@@ -1,0 +1,143 @@
+#pragma once
+
+#include "Global.hpp"
+#include "Channel.hpp"
+#include "TripleBuffer.hpp"
+#include "InputChannel.hpp"
+#include "flecs.h"
+
+namespace Lynn {
+
+    enum class RenderMode : uint8_t {
+        Game = 0,
+        Loading = 1
+    };
+
+    inline std::atomic<RenderMode>& GetRenderMode() {
+        static std::atomic<RenderMode> mode{RenderMode::Game};
+        return mode;
+    }
+
+    namespace Core {
+
+        enum class WorldRole : uint8_t {
+            Game = 0,
+            Loading = 1
+        };
+
+        class WorldActionQueue {
+        public:
+            void push(std::function<void(flecs::world&)> fn) {
+                if (!fn) return;
+                std::lock_guard<std::mutex> lock(mutex_);
+                actions_.push_back(std::move(fn));
+            }
+
+            bool empty() const {
+                std::lock_guard<std::mutex> lock(mutex_);
+                return actions_.empty();
+            }
+
+            size_t drainAndRun(flecs::world& world) {
+                std::vector<std::function<void(flecs::world&)>> batch;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (actions_.empty()) return 0u;
+                    batch.swap(actions_);
+                }
+                for (auto& fn : batch) {
+                    if (fn) fn(world);
+                }
+                return batch.size();
+            }
+
+        private:
+            mutable std::mutex mutex_;
+            std::vector<std::function<void(flecs::world&)>> actions_;
+        };
+
+        struct WorldRenderBridge {
+            WorldRole role{WorldRole::Game};
+            Channel channel{};
+            TripleBuffer<std::vector<EcsRequest::UpdateTransform>> transformTripleBuffer{};
+            TripleBuffer<std::vector<EcsRequest::UpdateMeshTransform>> meshTransformTripleBuffer{};
+            InputChannel inputChannel{};
+            WorldActionQueue worldActions{};
+
+            explicit WorldRenderBridge(WorldRole r = WorldRole::Game) : role(r) {}
+            WorldRenderBridge(const WorldRenderBridge&) = delete;
+            WorldRenderBridge& operator=(const WorldRenderBridge&) = delete;
+        };
+
+        struct WorldBridgeRef {
+            WorldRenderBridge* bridge{nullptr};
+        };
+
+        inline thread_local WorldRenderBridge* gThreadBridge{nullptr};
+
+        inline WorldRenderBridge& GetDefaultBridge() {
+            static WorldRenderBridge defaultBridge(WorldRole::Game);
+            return defaultBridge;
+        }
+
+        struct InputRoutingState {
+            std::atomic<WorldRenderBridge*> gameBridge{nullptr};
+            std::atomic<WorldRenderBridge*> loadingBridge{nullptr};
+        };
+
+        inline InputRoutingState& GetInputRoutingState() {
+            static InputRoutingState state;
+            return state;
+        }
+
+        inline void SetThreadActiveBridge(WorldRenderBridge* bridge) {
+            gThreadBridge = bridge;
+            gThreadChannel = bridge ? &bridge->channel : nullptr;
+            gThreadInputChannel = bridge ? &bridge->inputChannel : nullptr;
+        }
+
+        inline void SetInputRoutingBridges(WorldRenderBridge* game, WorldRenderBridge* loading = nullptr) {
+            auto& st = GetInputRoutingState();
+            st.gameBridge.store(game, std::memory_order_release);
+            st.loadingBridge.store(loading, std::memory_order_release);
+            gDefaultChannel.store(game ? &game->channel : nullptr, std::memory_order_release);
+            gDefaultInputChannel.store(game ? &game->inputChannel : nullptr, std::memory_order_release);
+        }
+
+        inline InputChannel& GetActiveInputChannel() {
+            const auto& st = GetInputRoutingState();
+            const RenderMode mode = GetRenderMode().load(std::memory_order_acquire);
+            WorldRenderBridge* target = (mode == RenderMode::Loading)
+                ? st.loadingBridge.load(std::memory_order_acquire)
+                : st.gameBridge.load(std::memory_order_acquire);
+            if (!target) target = st.gameBridge.load(std::memory_order_acquire);
+            return target ? target->inputChannel : GetDefaultBridge().inputChannel;
+        }
+
+        inline void AttachWorldBridge(flecs::world& world, WorldRenderBridge& bridge) {
+            world.set<WorldBridgeRef>({&bridge});
+        }
+
+        inline WorldRenderBridge& GetBridge(const flecs::world& world) {
+            if (const auto* ref = world.try_get<WorldBridgeRef>(); ref && ref->bridge) {
+                return *ref->bridge;
+            }
+            if (gThreadBridge) return *gThreadBridge;
+            return GetDefaultBridge();
+        }
+
+        inline InputChannel& GetInputChannel(const flecs::world& world) {
+            return GetBridge(world).inputChannel;
+        }
+
+    } // namespace Core
+
+    inline Channel& GetChannel(const flecs::world& world) {
+        return Core::GetBridge(world).channel;
+    }
+
+    inline void DeferWorldAction(const flecs::world& world, std::function<void(flecs::world&)> fn) {
+        Core::GetBridge(world).worldActions.push(std::move(fn));
+    }
+
+} // namespace Lynn

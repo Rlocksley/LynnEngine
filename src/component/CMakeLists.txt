@@ -1,0 +1,3 @@
+add_library(lynn_component INTERFACE)
+target_include_directories(lynn_component INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lynn_component INTERFACE lynn_core)

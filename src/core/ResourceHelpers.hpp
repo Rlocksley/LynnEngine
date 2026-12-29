@@ -1,0 +1,119 @@
+#pragma once
+
+#include "Global.hpp"
+#include "WorldRenderBridge.hpp"
+#include "PipelineConfig.hpp"
+#include "Texture.hpp"
+#include "Vertex.hpp"
+#include "flecs.h"
+
+namespace Lynn::Assets {
+
+    // Saves and restores flecs::world scope so named assets ("MeshPipe::Basic", "Mesh::Cube", etc.)
+    // always resolve from root scope even when called inside a Flecs module constructor!
+    struct ScopedRootScope {
+        flecs::world& world;
+        flecs::entity prev;
+        explicit ScopedRootScope(flecs::world& w) : world(w), prev(w.set_scope(0)) {}
+        ~ScopedRootScope() { world.set_scope(prev); }
+        ScopedRootScope(const ScopedRootScope&) = delete;
+        ScopedRootScope& operator=(const ScopedRootScope&) = delete;
+    };
+
+    inline flecs::entity registerMeshPipe(
+        flecs::world& world,
+        const std::string& name,
+        const RayTracingMeshPipelineConfig& config) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterMeshPipe{e.id(), config});
+        return e;
+    }
+
+    inline void unregisterMeshPipe(flecs::world& world, const std::string& name) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.lookup(name.c_str());
+        if (e.is_valid()) {
+            GetChannel(world).send(EcsRequest::UnregisterMeshPipe{e.id()});
+            e.destruct();
+        }
+    }
+
+    inline flecs::entity registerMeshGeometry(
+        flecs::world& world,
+        const std::string& name,
+        std::vector<Vertex::Mesh> vertices,
+        std::vector<uint32_t> indices,
+        bool allowBlasUpdate = false) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterMeshGeometry{
+            e.id(), std::move(vertices), std::move(indices), allowBlasUpdate
+        });
+        return e;
+    }
+
+    template<typename ShapeT>
+    inline flecs::entity registerShape(
+        flecs::world& world,
+        const std::string& name,
+        bool allowBlasUpdate = false) {
+        return registerMeshGeometry(world, name, ShapeT::vertices, ShapeT::indices, allowBlasUpdate);
+    }
+
+    inline void unregisterMeshGeometry(flecs::world& world, const std::string& name) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.lookup(name.c_str());
+        if (e.is_valid()) {
+            GetChannel(world).send(EcsRequest::UnregisterMeshGeometry{e.id()});
+            e.destruct();
+        }
+    }
+
+    inline flecs::entity registerTexture(
+        flecs::world& world,
+        const std::string& name,
+        const std::string& filePath,
+        VkFormat format = VK_FORMAT_R8G8B8A8_SRGB) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterTexture{
+            e.id(), Core::TextureCpu(filePath, format)
+        });
+        return e;
+    }
+
+    inline flecs::entity registerTexture(
+        flecs::world& world,
+        const std::string& name,
+        Core::TextureCpu&& cpuTexture) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterTexture{
+            e.id(), std::move(cpuTexture)
+        });
+        return e;
+    }
+
+    inline void unregisterTexture(flecs::world& world, const std::string& name) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.lookup(name.c_str());
+        if (e.is_valid()) {
+            GetChannel(world).send(EcsRequest::UnregisterTexture{e.id()});
+            e.destruct();
+        }
+    }
+
+    inline void setRayGenShader(flecs::world& world, const std::string& path) {
+        GetChannel(world).send(EcsRequest::SetRayGenShader{path});
+    }
+
+    inline void setMissShader(flecs::world& world, uint32_t rayType, const std::string& path) {
+        GetChannel(world).send(EcsRequest::SetMissShader{rayType, path});
+    }
+
+    inline void updateRayTracingConfig(flecs::world& world, const RayTracingConfig& cfg) {
+        GetChannel(world).send(EcsRequest::UpdateRayTracingConfig{cfg});
+    }
+
+} // namespace Lynn::Assets

@@ -1,0 +1,8 @@
+build/
+out/
+.vs/
+*.user
+*.suo
+*.log
+shader/*.spv
+pipeline_cache.bin

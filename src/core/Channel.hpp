@@ -1,0 +1,160 @@
+#pragma once
+
+#include "Global.hpp"
+#include "flecs.h"
+#include "component/Transform.hpp"
+#include "component/Material.hpp"
+#include "component/Light.hpp"
+#include "CameraData.hpp"
+#include "Vertex.hpp"
+#include "Texture.hpp"
+#include "PipelineConfig.hpp"
+
+namespace Lynn {
+
+    namespace EcsRequest {
+
+        struct CreateTransform      { flecs::entity_t entity; Component::WorldTransform transform; };
+        struct UpdateTransform      { flecs::entity_t entity; Component::WorldTransform transform; };
+        struct DestroyTransform     { flecs::entity_t entity; };
+
+        struct CreateMeshTransform  { flecs::entity_t entity; Component::MeshTransform transform; };
+        struct UpdateMeshTransform  { flecs::entity_t entity; Component::MeshTransform transform; };
+        struct DestroyMeshTransform { flecs::entity_t entity; };
+
+        struct MaterialData {
+            flecs::entity_t textures[5]{};
+            glm::vec4 albedo{1.0f, 1.0f, 1.0f, 1.0f};
+            glm::vec4 ambient{0.0f, 0.0f, 0.0f, 1.0f};
+            glm::vec4 emission{0.0f, 0.0f, 0.0f, 1.0f};
+            float roughness{0.5f};
+            float metallic{0.0f};
+            float ior{1.5f};
+            float reflectivity{0.0f};
+
+            MaterialData() = default;
+            explicit MaterialData(const Component::Material& m)
+                : albedo(m.albedo), ambient(m.ambient), emission(m.emission),
+                  roughness(m.roughness), metallic(m.metallic), ior(m.ior), reflectivity(m.reflectivity) {
+                for (uint32_t i = 0; i < 5u; ++i) {
+                    textures[i] = m.textures[i].id();
+                }
+            }
+        };
+
+        struct CreateMesh {
+            flecs::entity_t parent{0u};
+            flecs::entity_t entity{0u};
+            flecs::entity_t mesh{0u};
+            flecs::entity_t pipe{0u};
+            MaterialData    material{};
+            uint32_t        flags{1u};
+            uint8_t         visibilityMask{0xFFu};
+        };
+        struct DestroyMesh { flecs::entity_t entity{0u}; };
+
+        struct CreateLight  { flecs::entity_t parent{0u}; flecs::entity_t entity{0u}; Component::Light light{}; };
+        struct DestroyLight { flecs::entity_t entity{0u}; };
+        struct UpdateCamera { CameraData cameraData{}; };
+
+        struct RegisterMeshGeometry {
+            flecs::entity_t entity{0u};
+            std::vector<Vertex::Mesh> vertices;
+            std::vector<uint32_t> indices;
+            bool allowBlasUpdate{false};
+        };
+        struct UnregisterMeshGeometry { flecs::entity_t entity{0u}; };
+
+        struct RegisterTexture {
+            flecs::entity_t entity{0u};
+            Core::TextureCpu texture{};
+        };
+        struct UnregisterTexture { flecs::entity_t entity{0u}; };
+
+        struct RegisterMeshPipe {
+            flecs::entity_t entity{0u};
+            RayTracingMeshPipelineConfig config{};
+        };
+        struct UnregisterMeshPipe { flecs::entity_t entity{0u}; };
+
+        struct SetRayGenShader        { std::string shaderPath; };
+        struct SetMissShader          { uint32_t rayType{0u}; std::string shaderPath; };
+        struct UpdateRayTracingConfig { RayTracingConfig config{}; };
+
+        struct LoadingBarrier { uint64_t token{0u}; };
+
+        using EcsRequest = std::variant<
+            CreateTransform, DestroyTransform,
+            CreateMeshTransform, DestroyMeshTransform,
+            CreateMesh, DestroyMesh,
+            CreateLight, DestroyLight,
+            UpdateCamera,
+            RegisterMeshGeometry, UnregisterMeshGeometry,
+            RegisterTexture, UnregisterTexture,
+            RegisterMeshPipe, UnregisterMeshPipe,
+            SetRayGenShader, SetMissShader,
+            UpdateRayTracingConfig,
+            LoadingBarrier>;
+
+    } // namespace EcsRequest
+
+    class Channel {
+    public:
+        void send(const EcsRequest::EcsRequest& req) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requestQueue_.push_back(req);
+        }
+
+        void send(EcsRequest::EcsRequest&& req) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            requestQueue_.push_back(std::move(req));
+        }
+
+        void send(std::vector<EcsRequest::EcsRequest>&& reqs) {
+            if (reqs.empty()) return;
+            std::lock_guard<std::mutex> lock(mutex_);
+            requestQueue_.reserve(requestQueue_.size() + reqs.size());
+            requestQueue_.insert(requestQueue_.end(),
+                std::make_move_iterator(reqs.begin()),
+                std::make_move_iterator(reqs.end()));
+        }
+
+        void transfer() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (requestQueue_.empty()) return;
+            transferred_.reserve(transferred_.size() + requestQueue_.size());
+            transferred_.insert(transferred_.end(),
+                std::make_move_iterator(requestQueue_.begin()),
+                std::make_move_iterator(requestQueue_.end()));
+            requestQueue_.clear();
+        }
+
+        std::vector<EcsRequest::EcsRequest> drain(uint32_t maxRequests) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const size_t n = std::min<size_t>(transferred_.size(), maxRequests);
+            std::vector<EcsRequest::EcsRequest> out;
+            out.reserve(n);
+            for (size_t i = 0; i < n; ++i) {
+                out.push_back(std::move(transferred_[i]));
+            }
+            transferred_.erase(transferred_.begin(), transferred_.begin() + static_cast<ptrdiff_t>(n));
+            return out;
+        }
+
+    private:
+        std::vector<EcsRequest::EcsRequest> requestQueue_;
+        std::vector<EcsRequest::EcsRequest> transferred_;
+        std::mutex mutex_;
+    };
+
+    inline thread_local Channel* gThreadChannel{nullptr};
+    inline std::atomic<Channel*> gDefaultChannel{nullptr};
+
+    inline Channel& GetChannel() {
+        if (gThreadChannel) return *gThreadChannel;
+        if (Channel* def = gDefaultChannel.load(std::memory_order_acquire)) return *def;
+        static Channel fallback;
+        return fallback;
+    }
+
+} // namespace Lynn

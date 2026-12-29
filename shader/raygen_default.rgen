@@ -1,0 +1,77 @@
+#version 460
+#include "lynn_rt_common.glsl"
+
+layout(location = 0) rayPayloadEXT RayPayload payload;
+
+void main() {
+    const uvec2 pixel = gl_LaunchIDEXT.xy;
+    const uvec2 dims  = gl_LaunchSizeEXT.xy;
+    if (pixel.x >= dims.x || pixel.y >= dims.y) return;
+
+    const uint spp = max(1u, pc.samplesPerPixel);
+    const uint maxBounces = pc.maxBounces;
+
+    uint rng = (pixel.y * 1973u + pixel.x * 9277u + pc.frameIndex * 26699u) | 1u;
+    vec3 accumColor = vec3(0.0);
+
+    for (uint s = 0u; s < spp; ++s) {
+        vec2 jitter = (spp > 1u) ? vec2(lynnRand01(rng), lynnRand01(rng)) : vec2(0.5);
+        vec2 uv = (vec2(pixel) + jitter) / vec2(dims);
+        // Vulkan NDC: x in [-1, 1], y in [-1, 1] (top = -1, bottom = +1, matches projection[1][1] *= -1)
+        vec2 ndc = uv * 2.0 - 1.0;
+
+        vec4 target = uCamera.invProjection * vec4(ndc.x, ndc.y, 1.0, 1.0);
+        vec3 rayDirView = normalize(target.xyz / target.w);
+        vec3 rayOrigin  = (uCamera.invView * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        vec3 rayDir     = normalize((uCamera.invView * vec4(rayDirView, 0.0)).xyz);
+
+        vec3 throughput = vec3(1.0);
+        vec3 sampleRadiance = vec3(0.0);
+
+        for (uint bounce = 0u; bounce <= maxBounces; ++bounce) {
+            if (!lynnIsValidRay(rayOrigin, rayDir)) break;
+
+            payload.radiance    = vec3(0.0);
+            payload.hitT        = -1.0;
+            payload.nextOrigin  = vec3(0.0);
+            payload.flags       = 0u;
+            payload.nextDir     = vec3(0.0);
+            payload.rngState    = rng;
+            payload.attenuation = vec3(0.0);
+            payload.bounceDepth = bounce;
+
+            traceRayEXT(
+                uTlas,
+                gl_RayFlagsNoneEXT,
+                0xFFu,
+                LYNN_RAY_TYPE_RADIANCE,
+                LYNN_NUM_RAY_TYPES,
+                LYNN_RAY_TYPE_RADIANCE,
+                rayOrigin,
+                0.001,
+                rayDir,
+                uCamera.camRight.w, // farClip
+                0);
+
+            rng = payload.rngState;
+            sampleRadiance += throughput * payload.radiance;
+
+            if ((payload.flags & LYNN_PAYLOAD_CONTINUE) == 0u) {
+                break;
+            }
+
+            throughput *= payload.attenuation;
+            if (max(throughput.r, max(throughput.g, throughput.b)) < 0.005) {
+                break;
+            }
+
+            rayOrigin = payload.nextOrigin;
+            rayDir    = lynnSafeNormalize(payload.nextDir, vec3(0.0, 1.0, 0.0));
+        }
+
+        accumColor += sampleRadiance;
+    }
+
+    vec3 finalHdr = accumColor / float(spp);
+    imageStore(uHdrOutput, ivec2(pixel), vec4(finalHdr, 1.0));
+}

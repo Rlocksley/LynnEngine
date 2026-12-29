@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Material {
+    uvec4 textureIds;
+    vec4  albedo;
+    vec4  ambient;
+    vec4  emission;
+    float roughness;
+    float metallic;
+    uint  emissionTextureId;
+    uint  rtParamsPacked;
+}; // 80 B
+
+struct Mesh {
+    Material material;
+    uint     transformId;
+    uint     localTransformId;
+    uint     pipeId;
+    uint     geometryInfoId;
+    uint     flags;
+    uint     visibilityMask;
+    uint     valid;
+    uint     _pad0;
+}; // 112 B
+
+struct MeshInstance {
+    Mesh mesh;
+    uint meshId;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+}; // 128 B
+
+layout(set = 0, binding = 0, scalar) readonly buffer InInstances {
+    MeshInstance instances[];
+};
+
+layout(set = 0, binding = 1, scalar) writeonly buffer OutMeshes {
+    Mesh meshes[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) return;
+    MeshInstance inst = instances[idx];
+    meshes[inst.meshId] = inst.mesh;
+}
