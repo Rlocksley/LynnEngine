@@ -265,6 +265,7 @@ struct HitSurface {
     float    ior;
     float    reflectivity;
     vec3     emission;
+    bool     frontFace;
     Mesh     mesh;
 };
 
@@ -310,8 +311,9 @@ HitSurface lynnFetchHitSurface(vec2 attribs) {
     T = lynnSafeNormalize(T - N * dot(N, T), (abs(N.y) < 0.99) ? normalize(cross(vec3(0.0, 1.0, 0.0), N)) : normalize(cross(vec3(1.0, 0.0, 0.0), N)));
     vec3 B    = cross(N, T) * tanSign;
 
-    // Flip normals to face the incoming ray on backfaces
-    if (dot(Ngeo, gl_WorldRayDirectionEXT) > 0.0) {
+    // Track front/back face for optical refraction before flipping normals toward the incoming ray
+    s.frontFace = (dot(Ngeo, gl_WorldRayDirectionEXT) < 0.0);
+    if (!s.frontFace) {
         Ngeo = -Ngeo;
         N    = -N;
     }

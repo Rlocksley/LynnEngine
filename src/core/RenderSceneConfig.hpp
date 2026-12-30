@@ -18,11 +18,11 @@ namespace Lynn::Core {
         VkDeviceSize blasScratchBudgetBytes{DEFAULT_BLAS_SCRATCH_BUDGET_BYTES};
 
         // Per-scene VkDescriptorPool capacities
-        uint32_t maxDescriptorSets{64u};
+        uint32_t maxDescriptorSets{96u};
         uint32_t maxUniformBuffers{64u};
         uint32_t maxStorageBuffers{256u};
-        uint32_t maxCombinedImageSamplers{MAX_TEXTURES * MAX_FRAMES_IN_FLIGHT + 64u};
-        uint32_t maxStorageImages{32u};
+        uint32_t maxCombinedImageSamplers{MAX_TEXTURES * MAX_FRAMES_IN_FLIGHT + 128u};
+        uint32_t maxStorageImages{64u};
         uint32_t maxAccelStructs{16u};
 
         RayTracingConfig rayTracing{};

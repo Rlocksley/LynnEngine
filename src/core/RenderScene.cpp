@@ -287,8 +287,10 @@ namespace Lynn::Core {
         p.rtPipeline.traceRays(frameIndex, p.lights.getLightCount(), cmd);
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 4u, VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR);
 
-        // Stage 7: VK_KHR_dynamic_rendering ACES Filmic Tone-Mapping + Present transition
-        p.postProcess.recordToneMapAndPresent(frameIndex, p.rtPipeline.getConfig().exposure, cmd);
+        // Stage 7: Optional Compute Kawase HDR Bloom + VK_KHR_dynamic_rendering ACES Filmic Tone-Mapping + Present transition
+        const auto& rtCfg = p.rtPipeline.getConfig();
+        p.postProcess.recordToneMapAndPresent(
+            frameIndex, rtCfg.exposure, rtCfg.bloomIntensity, rtCfg.bloomThreshold, cmd);
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 5u, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 

@@ -1,5 +1,6 @@
 add_library(lynn_shape STATIC
     Shape.cpp
+    ProceduralShapes.cpp
 )
 
 target_include_directories(lynn_shape PUBLIC

@@ -20,6 +20,14 @@ SHADERS=(
     tlas_build_instances.comp
     post_tonemap.vert
     post_tonemap.frag
+    bloom_downsample.comp
+    bloom_upsample.comp
+    demo_sky.rmiss
+    demo_obsidian_floor.rchit
+    demo_brushed_metal.rchit
+    demo_glass.rchit
+    demo_iridescent.rchit
+    demo_emissive_rune.rchit
 )
 
 for f in "${SHADERS[@]}"; do

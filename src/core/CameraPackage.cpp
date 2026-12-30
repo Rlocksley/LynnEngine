@@ -27,11 +27,13 @@ namespace Lynn::Core {
         if (glm::length(forward) < 1e-5f) forward = glm::vec3(0.0f, 0.0f, -1.0f);
         forward = glm::normalize(forward);
 
-        glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
-        if (std::abs(glm::dot(forward, worldUp)) > 0.999f) {
-            worldUp = glm::vec3(0.0f, 0.0f, 1.0f);
+        glm::vec3 desiredUp = latestData_.up;
+        if (glm::length(desiredUp) < 1e-5f) desiredUp = glm::vec3(0.0f, 1.0f, 0.0f);
+        desiredUp = glm::normalize(desiredUp);
+        if (std::abs(glm::dot(forward, desiredUp)) > 0.998f) {
+            desiredUp = (std::abs(forward.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(0.0f, 0.0f, 1.0f);
         }
-        const glm::vec3 right = glm::normalize(glm::cross(forward, worldUp));
+        const glm::vec3 right = glm::normalize(glm::cross(forward, desiredUp));
         const glm::vec3 up    = glm::normalize(glm::cross(right, forward));
 
         const glm::mat4 view = glm::lookAtRH(latestData_.position, latestData_.position + forward, up);

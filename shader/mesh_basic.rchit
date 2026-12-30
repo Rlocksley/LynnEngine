@@ -22,7 +22,7 @@ void main() {
     if (payload.bounceDepth < pc.maxBounces && reflStrength > 0.08 && s.roughness < 0.45) {
         vec3 F0 = mix(vec3(0.04), s.baseColor, s.metallic);
         vec3 F  = lynnFresnelSchlick(max(dot(s.shadingNormal, V), 0.0), F0);
-        vec3 reflAtten = mix(F, F * s.baseColor, s.metallic) * max(s.reflectivity, 1.0 - s.roughness);
+        vec3 reflAtten = F * max(s.reflectivity, 1.0 - s.roughness);
 
         if (max(reflAtten.r, max(reflAtten.g, reflAtten.b)) > 0.02) {
             payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);

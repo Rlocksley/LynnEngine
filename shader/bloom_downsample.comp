@@ -1,0 +1,88 @@
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uSrc;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uDst;
+
+layout(push_constant) uniform BloomPush {
+    vec2  texelSize;
+    float threshold;
+    uint  passIndex;
+} pc;
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 safeSample(vec2 uv) {
+    vec3 c = texture(uSrc, uv).rgb;
+    if (any(isnan(c)) || any(isinf(c))) return vec3(0.0);
+    return clamp(c, vec3(0.0), vec3(64.0));
+}
+
+// Soft-knee quadratic bloom threshold (smooth roll-off avoids hard pulsing edges)
+vec3 applyThreshold(vec3 c, float thresh) {
+    float br = max(c.r, max(c.g, c.b));
+    float knee = thresh * 0.5 + 1e-4;
+    float soft = clamp(br - thresh + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee);
+    float contrib = max(soft, br - thresh) / max(br, 1e-4);
+    return c * max(contrib, 0.0);
+}
+
+// Karis luma weight suppresses single-pixel firefly flickering on pass 0
+float karisWeight(vec3 c) {
+    return 1.0 / (1.0 + luminance(c));
+}
+
+void main() {
+    ivec2 dstCoord = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize  = imageSize(uDst);
+    if (dstCoord.x >= dstSize.x || dstCoord.y >= dstSize.y) return;
+
+    vec2 uv = (vec2(dstCoord) + 0.5) / vec2(dstSize);
+    vec2 d  = pc.texelSize;
+
+    // 13-tap Jorge Jimenez energy-preserving downsample pattern
+    vec3 a = safeSample(uv + vec2(-2.0 * d.x,  2.0 * d.y));
+    vec3 b = safeSample(uv + vec2( 0.0,        2.0 * d.y));
+    vec3 c = safeSample(uv + vec2( 2.0 * d.x,  2.0 * d.y));
+
+    vec3 d0 = safeSample(uv + vec2(-2.0 * d.x, 0.0));
+    vec3 e  = safeSample(uv);
+    vec3 f  = safeSample(uv + vec2( 2.0 * d.x, 0.0));
+
+    vec3 g = safeSample(uv + vec2(-2.0 * d.x, -2.0 * d.y));
+    vec3 h = safeSample(uv + vec2( 0.0,       -2.0 * d.y));
+    vec3 i = safeSample(uv + vec2( 2.0 * d.x, -2.0 * d.y));
+
+    vec3 j = safeSample(uv + vec2(-d.x,  d.y));
+    vec3 k = safeSample(uv + vec2( d.x,  d.y));
+    vec3 l = safeSample(uv + vec2(-d.x, -d.y));
+    vec3 m = safeSample(uv + vec2( d.x, -d.y));
+
+    vec3 result;
+    if (pc.passIndex == 0u) {
+        vec3 g0 = applyThreshold((j + k + l + m) * 0.25, pc.threshold);
+        vec3 g1 = applyThreshold((a + b + d0 + e) * 0.25, pc.threshold);
+        vec3 g2 = applyThreshold((b + c + e + f) * 0.25, pc.threshold);
+        vec3 g3 = applyThreshold((d0 + e + g + h) * 0.25, pc.threshold);
+        vec3 g4 = applyThreshold((e + f + h + i) * 0.25, pc.threshold);
+
+        float w0 = karisWeight(g0) * 0.5;
+        float w1 = karisWeight(g1) * 0.125;
+        float w2 = karisWeight(g2) * 0.125;
+        float w3 = karisWeight(g3) * 0.125;
+        float w4 = karisWeight(g4) * 0.125;
+        float wSum = max(w0 + w1 + w2 + w3 + w4, 1e-4);
+        result = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / wSum;
+    } else {
+        result  = e * 0.125;
+        result += (a + c + g + i) * 0.03125;
+        result += (b + d0 + f + h) * 0.0625;
+        result += (j + k + l + m) * 0.125;
+    }
+
+    imageStore(uDst, dstCoord, vec4(max(result, vec3(0.0)), 1.0));
+}

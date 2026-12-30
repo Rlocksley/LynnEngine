@@ -25,6 +25,8 @@ namespace Lynn {
         uint32_t maxRecursionDepth{2u};
         uint32_t samplesPerPixel{1u};
         float    exposure{1.0f};
+        float    bloomIntensity{0.0f};
+        float    bloomThreshold{1.15f};
     };
 
 } // namespace Lynn

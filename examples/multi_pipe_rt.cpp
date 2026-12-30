@@ -137,8 +137,8 @@ struct MultiPipeShowcase {
         });
 
         // Animate orbiters & exercise live runtime MeshPipe hot-registration at tick 60
-        struct SimState { float time{0.0f}; uint32_t ticks{0u}; bool dynamicSwapped{false}; };
-        world.set<SimState>({});
+        struct SimState { float time{0.0f}; uint32_t ticks{0u}; bool dynamicSwapped{false}; flecs::entity orbitCube0{}; };
+        world.set<SimState>({.orbitCube0 = world.lookup("OrbitCube_0")});
 
         world.system<Component::Transform>("AnimateMultiPipe")
             .each([](flecs::iter& it, size_t i, Component::Transform& t) {
@@ -149,11 +149,12 @@ struct MultiPipeShowcase {
                     ++sim.ticks;
                     if (sim.ticks == 60u && !sim.dynamicSwapped) {
                         sim.dynamicSwapped = true;
-                        DeferWorldAction(it.world(), [](flecs::world& w) {
+                        const flecs::entity c0 = sim.orbitCube0;
+                        DeferWorldAction(it.world(), [c0](flecs::world& w) {
                             auto dynPipe = Assets::registerMeshPipe(w, "MeshPipe::DynamicChrome", {
                                 .closestHitShader = "shader/mesh_mirror.rchit.spv"
                             });
-                            if (auto c0 = w.lookup("OrbitCube_0"); c0.is_valid()) {
+                            if (c0.is_valid()) {
                                 c0.children([&](flecs::entity ch) {
                                     if (auto* m = ch.try_get_mut<Component::Mesh>()) {
                                         m->pipeline = dynPipe;
