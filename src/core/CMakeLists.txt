@@ -4,6 +4,7 @@ add_library(lynn_core STATIC
     CameraPackage.cpp
     ComputePipeline.cpp
     Core.cpp
+    DeformPackage.cpp
     DescriptorPool.cpp
     DescriptorSet.cpp
     Device.cpp

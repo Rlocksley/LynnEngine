@@ -1,0 +1,123 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Stateful 2D Shallow-Water Wave Equation PDE running in the target's Auxiliary SSBO!
+// Supports standalone operation (passIndex == 0) OR stacked additively on top of Gerstner waves (passIndex > 0)!
+//
+// AuxVec4Ref layout:
+//   data[0]                  = CPU splash impulse header: vec4(uCenter, vCenter, radiusUv, strength)
+//                              (strength != 0 triggers a Gaussian impulse on this tick; thread 0 clears or decays!)
+//   data[1 + ping*N + idx]   = vec4(hCurr, hPrev, 0, 0) (read plane)
+//   data[1 + pong*N + idx]   = vec4(hNext, hCurr, 0, 0) (write plane, zero neighbor data race!)
+//
+// params[0]: vec4(waveSpeedC2 [<=0.22], damping [0.992], heightScale, maxHeight)
+// params[1]: vec4(autoDropU, autoDropV, autoDropRadius, autoDropStrength) — optional live/periodic splash
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    uint cols = max(uint(t.gridDims.x + 0.5), 2u);
+    uint rows = max(uint(t.gridDims.y + 0.5), 2u);
+    uint N    = cols * rows;
+    if (localIdx >= N || t.auxElementCount < (1u + 2u * N)) return;
+
+    uint gx = localIdx % cols;
+    uint gy = localIdx / cols;
+
+    AuxVec4Ref aux = AuxVec4Ref(t.auxAddress);
+    uint readBase  = 1u + ((t.simStepIndex & 1u) * N);
+    uint writeBase = 1u + (((t.simStepIndex + 1u) & 1u) * N);
+
+    // Unconditionally stable 2D discrete wave equation (CFL c^2 <= 0.22)
+    float c2      = clamp((t.params[0].x > 0.0001) ? t.params[0].x : 0.19, 0.01, 0.22);
+    float damping = clamp((t.params[0].y > 0.5)    ? t.params[0].y : 0.993, 0.90, 0.999);
+    float hScale  = (t.params[0].z > 0.001)        ? t.params[0].z : 1.0;
+    float maxH    = (t.params[0].w > 0.01)         ? t.params[0].w : 1.2;
+
+    bool isBorder = (gx == 0u || gx + 1u >= cols || gy == 0u || gy + 1u >= rows);
+
+    float hC = 0.0;
+    float hNext = 0.0;
+    float hL = 0.0, hR = 0.0, hD = 0.0, hU = 0.0;
+
+    if (!isBorder) {
+        vec2 curPrev = aux.data[readBase + localIdx].xy;
+        hC = curPrev.x;
+        float hP = curPrev.y;
+
+        hL = aux.data[readBase + gy * cols + (gx - 1u)].x;
+        hR = aux.data[readBase + gy * cols + (gx + 1u)].x;
+        hD = aux.data[readBase + (gy - 1u) * cols + gx].x;
+        hU = aux.data[readBase + (gy + 1u) * cols + gx].x;
+
+        float lap = (hL + hR + hD + hU - 4.0 * hC);
+        hNext = (2.0 * hC - hP + c2 * lap) * damping;
+
+        vec2 gridUv = vec2(float(gx) / float(cols - 1u), float(gy) / float(rows - 1u));
+
+        // 1. CPU-injected splash impulse via Assets::updateDeformAuxData (data[0])
+        vec4 cpuSplash = aux.data[0];
+        if (abs(cpuSplash.w) > 1e-4 && cpuSplash.z > 1e-4) {
+            float d2 = dot(gridUv - cpuSplash.xy, gridUv - cpuSplash.xy);
+            float r2 = cpuSplash.z * cpuSplash.z;
+            if (d2 < r2 * 6.0) {
+                hNext += cpuSplash.w * exp(-d2 / max(r2, 1e-6));
+            }
+        }
+
+        // 2. Optional continuous ECS-driven bobbing/orbital splash driver (params[1])
+        vec4 ecsSplash = t.params[1];
+        if (abs(ecsSplash.w) > 1e-4 && ecsSplash.z > 1e-4) {
+            float d2 = dot(gridUv - ecsSplash.xy, gridUv - ecsSplash.xy);
+            float r2 = ecsSplash.z * ecsSplash.z;
+            if (d2 < r2 * 6.0) {
+                hNext += ecsSplash.w * exp(-d2 / max(r2, 1e-6));
+            }
+        }
+
+        hNext = clamp(hNext, -maxH, maxH);
+    }
+
+    aux.data[writeBase + localIdx] = vec4(hNext, hC, 0.0, 0.0);
+
+    // Decay CPU impulse header quickly (thread 0 clears it after a couple ticks so each splash is a clean pulse!)
+    if (localIdx == 0u && abs(aux.data[0].w) > 1e-4) {
+        aux.data[0].w *= 0.25;
+        if (abs(aux.data[0].w) < 1e-3) aux.data[0].w = 0.0;
+    }
+
+    // Apply height & surface slope onto vertex (either standalone or stacked on Gerstner pass!)
+    Vertex rest = lynnReadRestVertex(t, vIdx);
+    float mask = clamp(rest.color.a, 0.0, 1.0);
+    float dispY = hNext * hScale * mask;
+
+    // Estimate local cell spacing from params[2].xy (worldWidth, worldDepth) for accurate finite-difference normal
+    float worldW = (t.params[2].x > 0.1) ? t.params[2].x : 36.0;
+    float worldD = (t.params[2].y > 0.1) ? t.params[2].y : 36.0;
+    float dx = worldW / float(cols - 1u);
+    float dz = worldD / float(rows - 1u);
+    vec2 grad = vec2((hR - hL) / max(2.0 * dx, 1e-3), (hU - hD) / max(2.0 * dz, 1e-3)) * hScale * mask;
+
+    if (pc.passIndex == 0u) {
+        Vertex outV = rest;
+        outV.position.y += dispY;
+        vec3 N = lynnDeformSafeNormalize(vec3(-grad.x, 1.0, -grad.y), vec3(0.0, 1.0, 0.0));
+        vec3 T = lynnDeformSafeNormalize(vec3(1.0, grad.x, 0.0), vec3(1.0, 0.0, 0.0));
+        outV.normal  = N;
+        outV.tangent = vec4(T, 1.0);
+        outV.color   = vec4(1.0, 1.0, 1.0, rest.color.a);
+        lynnWriteOutVertex(t, vIdx, outV);
+    } else {
+        Vertex cur = lynnReadOutVertex(t, vIdx);
+        cur.position.y += dispY;
+        vec3 N = lynnDeformSafeNormalize(cur.normal + vec3(-grad.x, 0.0, -grad.y), cur.normal);
+        vec3 T = lynnDeformSafeNormalize(cur.tangent.xyz - N * dot(N, cur.tangent.xyz), vec3(1.0, 0.0, 0.0));
+        cur.normal  = N;
+        cur.tangent = vec4(T, cur.tangent.w);
+        cur.color   = vec4(1.0, 1.0, 1.0, rest.color.a);
+        lynnWriteOutVertex(t, vIdx, cur);
+    }
+}

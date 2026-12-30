@@ -1,0 +1,43 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Built-in Stage 2A Automatic GPU Normal Recompute:
+// Accumulates scale-invariant normalized face normals into fixed-point ivec3 per vertex via atomicAdd!
+void main() {
+    uint triIdx = gl_GlobalInvocationID.x;
+    if (triIdx >= pc.dispatchCount) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    IndexReadRef iBuf = IndexReadRef(t.indexAddress);
+    VertexRWRef  vBuf = VertexRWRef(t.outVertexAddress);
+
+    uint i0 = iBuf.indices[triIdx * 3u + 0u];
+    uint i1 = iBuf.indices[triIdx * 3u + 1u];
+    uint i2 = iBuf.indices[triIdx * 3u + 2u];
+
+    vec3 p0 = vBuf.vertices[i0].position;
+    vec3 p1 = vBuf.vertices[i1].position;
+    vec3 p2 = vBuf.vertices[i2].position;
+
+    vec3 crossN = cross(p1 - p0, p2 - p0);
+    float len2 = dot(crossN, crossN);
+    if (!(len2 > 1e-18) || isinf(len2)) return;
+
+    // Unit face normal scaled to 16-bit fixed-point (scale-invariant across 1mm crystals and 10km oceans!)
+    vec3 fn = crossN * inversesqrt(len2);
+    ivec3 q = ivec3(round(fn * 65536.0));
+
+    atomicAdd(uNormalAccum.accum[i0 * 3u + 0u], q.x);
+    atomicAdd(uNormalAccum.accum[i0 * 3u + 1u], q.y);
+    atomicAdd(uNormalAccum.accum[i0 * 3u + 2u], q.z);
+
+    atomicAdd(uNormalAccum.accum[i1 * 3u + 0u], q.x);
+    atomicAdd(uNormalAccum.accum[i1 * 3u + 1u], q.y);
+    atomicAdd(uNormalAccum.accum[i1 * 3u + 2u], q.z);
+
+    atomicAdd(uNormalAccum.accum[i2 * 3u + 0u], q.x);
+    atomicAdd(uNormalAccum.accum[i2 * 3u + 1u], q.y);
+    atomicAdd(uNormalAccum.accum[i2 * 3u + 2u], q.z);
+}

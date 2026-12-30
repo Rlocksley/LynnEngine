@@ -41,14 +41,27 @@ namespace Lynn::Core {
         VkAccelerationStructureKHR handle{VK_NULL_HANDLE};
         std::shared_ptr<Buffer<uint8_t>> storage{};
         VkDeviceAddress address{0u};
+        VkDeviceAddress vertexAddress{0u};
+        VkDeviceAddress indexAddress{0u};
+        uint32_t vertexCount{0u};
+        uint32_t primitiveCount{0u};
+        VkDeviceSize buildScratchSize{0u};
+        VkDeviceSize updateScratchSize{0u};
         bool alive{false};
         bool allowUpdate{false};
+        bool builtOnce{false};
+    };
+
+    struct BlasRefitRequest {
+        GeometryInfoId infoId{INVALID_INDEX};
+        bool           forceFullRebuild{false};
     };
 
     class AccelerationStructurePackage {
     public:
         AccelerationStructurePackage(
             uint32_t maxMeshes,
+            uint32_t maxGeometryInfos,
             VkDeviceSize blasScratchBudgetBytes,
             const TransformPackage& transforms,
             const MeshPackage& meshes,
@@ -66,6 +79,15 @@ namespace Lynn::Core {
 
         // Called in processEcsRequests() when a geometry is unregistered.
         void onGeometryRemoved(GeometryInfoId infoId, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue);
+
+        // Per-frame deformable BLAS redirect table (maps static/forked baseGeoId -> frameIndex's deformed GeometryInfoId).
+        void setDeformGeoRedirect(uint32_t frameIndex, GeometryInfoId baseId, GeometryInfoId deformedFrameId);
+        void clearDeformGeoRedirect(GeometryInfoId baseId);
+
+        // Zero-stall readback of GPU active deformable geometry bitmask from frameIndex (fence already signaled).
+        void processDeformActiveBitsReadback(uint32_t frameIndex);
+        bool isDeformGeoActive(GeometryInfoId baseId) const;
+        bool hasDeformActiveBitmaskReady() const { return hasDeformActiveBitsSnapshot_; }
 
         // Reads back completed compaction size queries for frameIndex (fence already signaled)
         // and schedules zero-stall compact BLAS copies.
@@ -86,9 +108,17 @@ namespace Lynn::Core {
 
         void markTlasDirty() { tlasDirtyFrames_ = MAX_FRAMES_IN_FLIGHT; }
 
-        // Stage 3: Batched budgeted BLAS builds + compaction size queries + ready compaction copies.
-        void recordBlasBuildsAndCompactions(
+        // Stage 3A: Batched budgeted static/initial BLAS builds + compaction size queries.
+        bool recordBlasBuildsAndCompactions(
             uint32_t frameIndex,
+            const Command& cmd,
+            DeferredDeletionQueue& deletionQueue);
+
+        // Stage 3B: Per-frame dynamic BLAS refits (MODE_UPDATE_KHR) + optional periodic full rebuilds (MODE_BUILD_KHR).
+        void recordDynamicBlasRefits(
+            uint32_t frameIndex,
+            const std::vector<BlasRefitRequest>& requests,
+            bool insertPreBarrier,
             const Command& cmd,
             DeferredDeletionQueue& deletionQueue);
 
@@ -141,6 +171,8 @@ namespace Lynn::Core {
             const IBufferResource& pipeInfoBuffer);
 
         uint32_t maxMeshes_{0u};
+        uint32_t maxGeometryInfos_{0u};
+        uint32_t deformBitWords_{0u};
         VkDeviceSize scratchAlign_{256u};
         VkDeviceSize blasScratchBudget_{DEFAULT_BLAS_SCRATCH_BUDGET_BYTES};
 
@@ -154,11 +186,16 @@ namespace Lynn::Core {
         std::vector<PendingCompactionCopy> pendingCompactions_;
         std::array<std::vector<PendingCompactionCopy>, MAX_FRAMES_IN_FLIGHT> inFlightCompactions_;
 
-        // Double-buffered GPU-driven TLAS + Per-Frame MeshLodRuntime + Zero-Stall Atomic Telemetry
+        // Double-buffered GPU-driven TLAS + Per-Frame MeshLodRuntime + Zero-Stall Atomic Telemetry + Deform Redirects
         BufferGpu<VkAccelerationStructureInstanceKHR> tlasInstanceBuffer_;
         BufferGpu<MeshLodRuntime> meshLodRuntimeBuffer_;
         BufferHostGpu<uint32_t> lodCountersBuffer_;
+        BufferHostGpu<uint32_t> deformGeoMapBuffer_;
+        BufferHostGpu<uint32_t> activeDeformBitsBuffer_;
         std::array<bool, MAX_FRAMES_IN_FLIGHT> lodCountersSubmitted_{};
+        std::array<bool, MAX_FRAMES_IN_FLIGHT> deformBitsSubmitted_{};
+        std::vector<uint32_t> latestActiveDeformBits_;
+        bool hasDeformActiveBitsSnapshot_{false};
         LodStats latestLodStats_{};
 
         glm::vec3 lastLodCamPos_{std::numeric_limits<float>::max()};

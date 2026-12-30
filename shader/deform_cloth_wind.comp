@@ -1,0 +1,44 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Subrange-friendly cloth / banner wind deformer (pin weight in rest.color.a: 0 = rigid pin, 1 = free trailing edge!).
+// Only updates vertex positions — pairs cleanly with built-in automatic GPU normal/tangent recompute!
+// params[0]: vec4(windSpeed, amplitude, phaseOffset, spatialFreq)
+// params[1]: vec4(windDirX, windDirY, windDirZ, droopAmount)
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    Vertex rest = lynnReadRestVertex(t, vIdx);
+
+    float pinWeight = clamp(rest.color.a, 0.0, 1.0) * lynnSampleDeformMask(t, rest.texCoord, vec4(1.0)).r;
+    float speed = (t.params[0].x > 0.001) ? t.params[0].x : 3.2;
+    float amp   = (t.params[0].y > 0.001) ? t.params[0].y : 0.35;
+    float phase = t.params[0].z;
+    float freq  = (t.params[0].w > 0.001) ? t.params[0].w : 2.2;
+
+    float tNow = pc.time * speed + phase;
+    float u = rest.texCoord.x;
+    float v = rest.texCoord.y;
+
+    // Multi-harmonic traveling wind billow + cross-flutter
+    float w1 = sin(u * freq * LYNN_TWO_PI - tNow * 1.45 + v * 1.8);
+    float w2 = 0.45 * sin(u * freq * 2.15 * LYNN_TWO_PI - tNow * 2.65 - v * 3.1);
+    float w3 = 0.22 * cos(v * 5.2 + u * 3.4 - tNow * 3.8);
+
+    float gust = 0.78 + 0.22 * sin(pc.time * 0.85 + phase * 1.7);
+    float env  = pinWeight * pinWeight; // quadratic envelope keeps pinned edge tangent smooth!
+
+    vec3 outPos = rest.position;
+    outPos.z += (w1 + w2 + w3) * amp * gust * env;
+    // Slight length conservation pull-in + natural edge flutter
+    outPos.x -= abs(w1) * amp * 0.14 * env;
+    outPos.y += (w2 * 0.18 * amp - t.params[1].w * env) * env;
+
+    Vertex outV   = rest;
+    outV.position = outPos;
+    lynnWriteOutVertex(t, vIdx, outV);
+}

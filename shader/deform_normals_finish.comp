@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Built-in Stage 2B Automatic GPU Normal & Tangent Finish:
+// Normalizes accumulated smooth vertex normal and Gram-Schmidt re-orthogonalizes tangent preserving handedness!
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    Vertex v = lynnReadOutVertex(t, vIdx);
+
+    vec3 acc = vec3(
+        float(uNormalAccum.accum[vIdx * 3u + 0u]),
+        float(uNormalAccum.accum[vIdx * 3u + 1u]),
+        float(uNormalAccum.accum[vIdx * 3u + 2u]));
+
+    vec3 N = lynnDeformSafeNormalize(acc, v.normal);
+    vec3 T = v.tangent.xyz;
+    T = T - N * dot(N, T);
+    vec3 fallbackT = (abs(N.y) < 0.99)
+        ? normalize(cross(vec3(0.0, 1.0, 0.0), N))
+        : normalize(cross(vec3(1.0, 0.0, 0.0), N));
+    T = lynnDeformSafeNormalize(T, fallbackT);
+
+    v.normal  = N;
+    v.tangent = vec4(T, (v.tangent.w < 0.0) ? -1.0 : 1.0);
+    lynnWriteOutVertex(t, vIdx, v);
+}

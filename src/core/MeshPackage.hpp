@@ -84,6 +84,25 @@ namespace Lynn::Core {
             anyChanged_ = true;
         }
 
+        bool hasMesh(MeshEntity entity) const {
+            return entityToMeshId_.find(entity) != entityToMeshId_.end();
+        }
+
+        uint32_t getMeshGeometryInfoId(MeshEntity entity) const {
+            const auto it = entityToMeshId_.find(entity);
+            return (it != entityToMeshId_.end()) ? meshes_[it->second].geometryInfoId : INVALID_INDEX;
+        }
+
+        void setMeshGeometryInfoId(MeshEntity entity, uint32_t newGeoInfoId) {
+            const auto it = entityToMeshId_.find(entity);
+            if (it == entityToMeshId_.end()) return;
+            const MeshId id = it->second;
+            if (meshes_[id].geometryInfoId == newGeoInfoId) return;
+            meshes_[id].geometryInfoId = newGeoInfoId;
+            dirty_.mark(id);
+            anyChanged_ = true;
+        }
+
         bool consumeChangedFlag() {
             const bool c = anyChanged_;
             anyChanged_ = false;

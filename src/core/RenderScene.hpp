@@ -17,6 +17,7 @@
 #include "MeshPackage.hpp"
 #include "RayTracingPipelinePackage.hpp"
 #include "AccelerationStructurePackage.hpp"
+#include "DeformPackage.hpp"
 
 namespace Lynn::Core {
 
@@ -65,6 +66,7 @@ namespace Lynn::Core {
             MeshPackage                  meshes;
             RayTracingPipelinePackage    rtPipeline;
             AccelerationStructurePackage accelStruct;
+            DeformPackage                deform;
 
             explicit Packages(const RenderSceneConfig& cfg)
                 : postProcess(),
@@ -75,8 +77,9 @@ namespace Lynn::Core {
                   geometries(cfg.maxMeshVertices, cfg.maxMeshIndices, cfg.maxGeometryInfos),
                   meshes(cfg.maxMeshes),
                   rtPipeline(cfg.maxMeshPipelines, cfg.rayTracing),
-                  accelStruct(cfg.maxMeshes, cfg.blasScratchBudgetBytes,
-                              transforms, meshes, geometries, rtPipeline.getPipeInfoBuffer()) {
+                  accelStruct(cfg.maxMeshes, cfg.maxGeometryInfos, cfg.blasScratchBudgetBytes,
+                              transforms, meshes, geometries, rtPipeline.getPipeInfoBuffer()),
+                  deform(cfg.maxDeformTargets, cfg.maxDeformVertices, camera, textures) {
                 rtPipeline.buildDescriptorSet(
                     accelStruct.getTlasArray(),
                     postProcess.getHdrImageView(),

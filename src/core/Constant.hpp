@@ -21,6 +21,17 @@ namespace Lynn::Core {
     // Asset-level Geometry/BLAS LOD capacity
     constexpr uint32_t MAX_GEOMETRY_LODS   = 4u;
 
+    // GeometryInfo flags (clean seam for future Procedural AABB / SDF .rint geometry)
+    constexpr uint32_t GEO_FLAG_DEFORMABLE      = 1u << 0;
+    constexpr uint32_t GEO_FLAG_PROCEDURAL_AABB = 1u << 1;
+
+    // GPU Compute Mesh Deformation capacities
+    constexpr uint32_t MAX_DEFORM_PIPES    = 64u;
+    constexpr uint32_t MAX_DEFORM_TARGETS  = 1024u;
+    constexpr uint32_t MAX_DEFORM_PASSES   = 4u;
+    constexpr uint32_t MAX_DEFORM_PARAMS   = 8u;
+    constexpr uint32_t MAX_DEFORM_VERTICES = 2u * 1024u * 1024u;
+
     // Default Game scene capacities (parameterized via RenderSceneConfig)
     constexpr uint32_t MAX_MESH_PIPELINES      = 64u;
     constexpr uint32_t MAX_TEXTURES            = 4096u;

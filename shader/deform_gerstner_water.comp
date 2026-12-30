@@ -1,0 +1,82 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Multi-octave 3D Gerstner Wave compute deformer with exact analytical normals, tangents, and crest foam!
+// params[0..5]: vec4(dir.x, dir.y, steepness, wavelength)
+// params[6]:    vec4(timeScale, ampScale, centerRippleAmp, centerRippleFreq)
+// params[7]:    vec4(centerX, centerZ, rippleSpeed, reserved)
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    Vertex rest = lynnReadRestVertex(t, vIdx);
+
+    // Shoreline / edge feather mask via vertex alpha & optional bindless ProcTex mask texture
+    float mask = clamp(rest.color.a, 0.0, 1.0) * lynnSampleDeformMask(t, rest.texCoord, vec4(1.0)).r;
+
+    float timeScale = (t.params[6].x > 0.001) ? t.params[6].x : 1.0;
+    float ampScale  = (t.params[6].y > 0.001) ? t.params[6].y : 1.0;
+    float simTime   = pc.time * timeScale;
+
+    vec3 pos  = rest.position;
+    vec3 tanX = vec3(1.0, 0.0, 0.0);
+    vec3 tanZ = vec3(0.0, 0.0, 1.0);
+    float crestAccum = 0.0;
+
+    for (int i = 0; i < 6; ++i) {
+        vec4 w = t.params[i];
+        if (w.w <= 1e-4 || w.z <= 1e-5) continue;
+
+        vec2  d = lynnDeformSafeNormalize(vec3(w.x, 0.0, w.y), vec3(1.0, 0.0, 0.0)).xz;
+        float k = LYNN_TWO_PI / w.w;
+        float c = sqrt(9.81 / k);
+        float phase = k * (dot(d, rest.position.xz) - c * simTime);
+        float s = sin(phase);
+        float co = cos(phase);
+
+        float q = clamp(w.z * ampScale * mask, 0.0, 0.48);
+        float a = q / k;
+
+        pos.x += d.x * (a * co);
+        pos.y += a * s;
+        pos.z += d.y * (a * co);
+
+        // Exact analytical Gerstner surface partial derivatives
+        tanX += vec3(-d.x * d.x * (q * s),  d.x * (q * co), -d.x * d.y * (q * s));
+        tanZ += vec3(-d.x * d.y * (q * s),  d.y * (q * co), -d.y * d.y * (q * s));
+        crestAccum += max(s, 0.0) * q;
+    }
+
+    // Optional continuous harmonic radial ripple source
+    float ripAmp  = t.params[6].z * ampScale * mask;
+    float ripFreq = t.params[6].w;
+    if (ripAmp > 1e-5 && ripFreq > 1e-4) {
+        vec2  rel = rest.position.xz - t.params[7].xy;
+        float r   = length(rel);
+        float spd = (t.params[7].z > 0.001) ? t.params[7].z : 4.0;
+        float att = exp(-r * 0.14);
+        float ph  = r * ripFreq - simTime * spd;
+        float dh  = ripAmp * att * sin(ph);
+        pos.y += dh;
+        if (r > 1e-4) {
+            float dhdR = ripAmp * att * (ripFreq * cos(ph) - 0.14 * sin(ph));
+            vec2 dir = rel / r;
+            tanX.y += dhdR * dir.x;
+            tanZ.y += dhdR * dir.y;
+        }
+    }
+
+    vec3 N = lynnDeformSafeNormalize(cross(tanZ, tanX), vec3(0.0, 1.0, 0.0));
+    vec3 T = lynnDeformSafeNormalize(tanX - N * dot(N, tanX), vec3(1.0, 0.0, 0.0));
+
+    Vertex outV   = rest;
+    outV.position = pos;
+    outV.normal   = N;
+    outV.tangent  = vec4(T, 1.0);
+    // Keep neutral white RGB so Beer-Lambert water tint stays pure emerald-turquoise!
+    outV.color    = vec4(1.0, 1.0, 1.0, rest.color.a);
+    lynnWriteOutVertex(t, vIdx, outV);
+}

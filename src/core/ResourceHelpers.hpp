@@ -39,6 +39,38 @@ namespace Lynn::Assets {
         }
     }
 
+    inline flecs::entity registerDeformPipe(
+        flecs::world& world,
+        const std::string& name,
+        const DeformPipeConfig& config) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        DeformPipeConfig cfg = config;
+        if (cfg.name.empty()) cfg.name = name;
+        GetChannel(world).send(EcsRequest::RegisterDeformPipe{e.id(), std::move(cfg)});
+        return e;
+    }
+
+    inline void unregisterDeformPipe(flecs::world& world, const std::string& name) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.lookup(name.c_str());
+        if (e.is_valid()) {
+            GetChannel(world).send(EcsRequest::UnregisterDeformPipe{e.id()});
+            e.destruct();
+        }
+    }
+
+    inline void updateDeformAuxData(
+        const flecs::world& world,
+        flecs::entity targetEntity,
+        std::vector<uint8_t> bytes,
+        uint32_t byteOffset = 0u) {
+        if (!targetEntity.is_valid() || bytes.empty()) return;
+        GetChannel(world).send(EcsRequest::UpdateDeformAuxData{
+            targetEntity.id(), byteOffset, std::move(bytes)
+        });
+    }
+
     inline flecs::entity registerMeshGeometry(
         flecs::world& world,
         const std::string& name,

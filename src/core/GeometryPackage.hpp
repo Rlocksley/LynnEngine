@@ -51,6 +51,7 @@ namespace Lynn::Core {
         GeometryPackage(uint32_t maxVertices, uint32_t maxIndices, uint32_t maxInfos)
             : vertexBuffer_(maxVertices,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR),
@@ -218,6 +219,116 @@ namespace Lynn::Core {
 
             pendingCopies_.clear();
         }
+
+        // Allocates a lightweight GeometryInfo slot pointing to an external vertex BDA (e.g., per-frame deformed output slice)
+        // while reusing the base geometry's immutable index buffer and bounding sphere (zero vertex/index allocation!).
+        GeometryInfoId addExternalGeometryView(
+            const GeometryInfo& templateInfo,
+            uint64_t vertexAddress,
+            uint32_t extraFlags = GEO_FLAG_DEFORMABLE) {
+            const GeometryInfoId infoId = infoBuffer_.allocate();
+            GeometryInfo info = templateInfo;
+            info.vertexAddress = vertexAddress;
+            info.blasAddress   = 0u;
+            info.flags        |= extraFlags;
+            info.lodCount      = 1u;
+            info.lodGeometryIds[0] = infoId;
+            for (uint32_t lvl = 1u; lvl < MAX_GEOMETRY_LODS; ++lvl) {
+                info.lodGeometryIds[lvl] = INVALID_INDEX;
+            }
+            if (infoId >= infos_.size()) {
+                infos_.resize(static_cast<size_t>(infoId) + 1);
+                allocs_.resize(static_cast<size_t>(infoId) + 1);
+            }
+            infos_[infoId] = info;
+            allocs_[infoId] = GeometryAlloc{{0u, 0u}, {0u, 0u}, true, {}};
+            markInfoDirty(infoId);
+            return infoId;
+        }
+
+        // Creates a lightweight forked LOD chain of GeometryInfo views for a unique per-instance deformer.
+        // Shares immutable rest vertices, indices, and thresholds; caller binds per-frame deformed BLAS redirects!
+        std::vector<GeometryInfoId> addForkedLodChainView(const std::vector<GeometryInfoId>& sourceLodIds) {
+            LYNN_ASSERT(!sourceLodIds.empty(), "GeometryPackage", "addForkedLodChainView", "Empty source LOD list.");
+            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(sourceLodIds.size()), MAX_GEOMETRY_LODS);
+            std::vector<GeometryInfoId> forked;
+            forked.reserve(count);
+
+            for (uint32_t lvl = 0u; lvl < count; ++lvl) {
+                const GeometryInfo& src = getGeometryInfo(sourceLodIds[lvl]);
+                const GeometryInfoId id = infoBuffer_.allocate();
+                GeometryInfo info = src;
+                info.flags |= GEO_FLAG_DEFORMABLE;
+                info.lodLevel = lvl;
+                if (id >= infos_.size()) {
+                    infos_.resize(static_cast<size_t>(id) + 1);
+                    allocs_.resize(static_cast<size_t>(id) + 1);
+                }
+                infos_[id] = info;
+                allocs_[id] = GeometryAlloc{allocs_[sourceLodIds[lvl]].vRange, allocs_[sourceLodIds[lvl]].iRange, true, {}};
+                markInfoDirty(id);
+                forked.push_back(id);
+            }
+
+            const GeometryInfoId baseId = forked[0];
+            infos_[baseId].lodCount = count;
+            for (uint32_t lvl = 0u; lvl < MAX_GEOMETRY_LODS; ++lvl) {
+                infos_[baseId].lodGeometryIds[lvl] = (lvl < count) ? forked[lvl] : INVALID_INDEX;
+            }
+            markInfoDirty(baseId);
+            if (count > 1u || infos_[baseId].lodThresholds.w > 0.0f) {
+                ++activeLodChainCount_;
+            }
+            return forked;
+        }
+
+        // Frees an external/forked GeometryInfo slot ONLY (never frees shared rest vertex/index buffers!).
+        void removeExternalGeometryView(
+            GeometryInfoId infoId,
+            uint32_t frameIndex,
+            DeferredDeletionQueue& deletionQueue,
+            bool decrementLodChainCount = false) {
+            if (infoId == INVALID_INDEX || infoId >= allocs_.size() || !allocs_[infoId].alive) return;
+            if (decrementLodChainCount && activeLodChainCount_ > 0u &&
+                (infos_[infoId].lodCount > 1u || infos_[infoId].lodThresholds.w > 0.0f)) {
+                --activeLodChainCount_;
+            }
+            allocs_[infoId].alive = false;
+            infos_[infoId].blasAddress = 0u;
+            infos_[infoId].lodCount = 0u;
+            markInfoDirty(infoId);
+            deletionQueue.enqueue(frameIndex, [this, infoId]() {
+                infoBuffer_.free(infoId);
+            });
+        }
+
+        bool hasGeometry(GeometryEntity entity) const {
+            return entityToInfoId_.find(entity) != entityToInfoId_.end();
+        }
+
+        std::vector<GeometryInfoId> getAllLodGeometryIds(GeometryInfoId baseId) const {
+            std::vector<GeometryInfoId> out;
+            if (baseId == INVALID_INDEX || baseId >= infos_.size() || !allocs_[baseId].alive) return out;
+            const GeometryInfo& base = infos_[baseId];
+            const uint32_t count = std::clamp(base.lodCount, 1u, MAX_GEOMETRY_LODS);
+            out.reserve(count);
+            for (uint32_t i = 0u; i < count; ++i) {
+                const GeometryInfoId id = base.lodGeometryIds[i];
+                if (id != INVALID_INDEX && id < allocs_.size() && allocs_[id].alive) {
+                    out.push_back(id);
+                }
+            }
+            if (out.empty()) out.push_back(baseId);
+            return out;
+        }
+
+        VertexRange getVertexRange(GeometryInfoId infoId) const {
+            LYNN_ASSERT(infoId < allocs_.size(), "GeometryPackage", "getVertexRange", "infoId out of range.");
+            return allocs_[infoId].vRange;
+        }
+
+        const BufferRanges<Vertex::Mesh>& getVertexBuffer() const { return vertexBuffer_; }
+        uint32_t getMaxInfos() const { return infoBuffer_.capacity(); }
 
         GeometryInfoId getGeometryInfoId(GeometryEntity entity) const {
             const auto it = entityToInfoId_.find(entity);

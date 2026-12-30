@@ -347,6 +347,7 @@ namespace Lynn::Core {
         VkBuffer getVkBuffer(uint32_t frameIndex) const override { return buffers_[frameIndex % MAX_FRAMES_IN_FLIGHT].vkBuffer; }
         VkBufferUsageFlags getVkBufferUsage() const override { return buffers_[0].usage; }
         VkDeviceAddress getVkDeviceAddress(uint32_t frameIndex = 0u) const { return buffers_[frameIndex % MAX_FRAMES_IN_FLIGHT].address; }
+        uint32_t capacity() const { return capacity_; }
 
         uint32_t allocate() {
             if (!freeIndices_.empty()) {

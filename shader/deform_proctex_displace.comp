@@ -1,0 +1,47 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Bindless ProcTex texture-driven 3D sculpture displacement + harmonic morphing!
+// Intentionally modifies ONLY v.position -> relies on built-in GPU Normal/Tangent Recompute (recomputeNormals = true)!
+// params[0]: vec4(dispAmp, twistAmp, pulseFreq, phaseOffset)
+// params[1]: vec4(scrollU, scrollV, harmonicFreq, reserved)
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    Vertex rest = lynnReadRestVertex(t, vIdx);
+
+    float dispAmp   = (t.params[0].x > 0.0001) ? t.params[0].x : 0.24;
+    float twistAmp  = t.params[0].y;
+    float pulseFreq = (t.params[0].z > 0.001)  ? t.params[0].z : 1.6;
+    float phase     = t.params[0].w;
+
+    vec2 scrollUv = fract(rest.texCoord + pc.time * t.params[1].xy);
+    vec4 texSample = (t.maskTextureId != LYNN_INVALID_INDEX)
+        ? textureLod(uTextures[nonuniformEXT(t.maskTextureId)], scrollUv, 3.0)
+        : vec4(0.5);
+    float texH = (texSample.r - 0.5) * 2.0;
+
+    float hFreq = (t.params[1].z > 0.01) ? t.params[1].z : 2.6;
+    float harmonic = sin(rest.position.x * hFreq + pc.time * pulseFreq + phase)
+                   * cos(rest.position.y * hFreq - pc.time * pulseFreq * 0.8)
+                   * sin(rest.position.z * hFreq + pc.time * pulseFreq * 0.65);
+
+    float disp = (0.30 * texH + 0.70 * harmonic) * dispAmp * clamp(rest.color.a, 0.0, 1.0);
+    vec3 pos = rest.position + rest.normal * disp;
+
+    // Optional smooth axial twist around Y
+    if (abs(twistAmp) > 1e-4) {
+        float ang = sin(pc.time * pulseFreq * 0.7 + phase) * twistAmp * pos.y;
+        float c = cos(ang);
+        float s = sin(ang);
+        pos.xz = mat2(c, -s, s, c) * pos.xz;
+    }
+
+    Vertex outV   = rest;
+    outV.position = pos;
+    lynnWriteOutVertex(t, vIdx, outV);
+}

@@ -9,6 +9,7 @@
 #include "Vertex.hpp"
 #include "Texture.hpp"
 #include "PipelineConfig.hpp"
+#include "DeformDesc.hpp"
 
 namespace Lynn {
 
@@ -108,6 +109,24 @@ namespace Lynn {
         };
         struct UnregisterMeshPipe { flecs::entity_t entity{0u}; };
 
+        struct RegisterDeformPipe {
+            flecs::entity_t entity{0u};
+            DeformPipeConfig config{};
+        };
+        struct UnregisterDeformPipe { flecs::entity_t entity{0u}; };
+
+        struct AttachDeformer {
+            flecs::entity_t    targetEntity{0u};
+            bool               isMeshInstance{false};
+            Core::DeformerDesc desc{};
+        };
+        struct UpdateDeformAuxData {
+            flecs::entity_t      targetEntity{0u};
+            uint32_t             byteOffset{0u};
+            std::vector<uint8_t> bytes{};
+        };
+        struct DetachDeformer { flecs::entity_t targetEntity{0u}; };
+
         struct SetRayGenShader        { std::string shaderPath; };
         struct SetMissShader          { uint32_t rayType{0u}; std::string shaderPath; };
         struct SetSkyTexture          { flecs::entity_t entity{0u}; float rotationRad{0.0f}; float intensity{1.0f}; };
@@ -124,6 +143,8 @@ namespace Lynn {
             RegisterMeshGeometry, RegisterMeshGeometryLod, UnregisterMeshGeometry,
             RegisterTexture, UnregisterTexture,
             RegisterMeshPipe, UnregisterMeshPipe,
+            RegisterDeformPipe, UnregisterDeformPipe,
+            AttachDeformer, UpdateDeformAuxData, DetachDeformer,
             SetRayGenShader, SetMissShader, SetSkyTexture,
             UpdateRayTracingConfig,
             LoadingBarrier>;

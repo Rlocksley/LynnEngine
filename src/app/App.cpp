@@ -61,6 +61,16 @@ namespace Lynn {
         return *this;
     }
 
+    App& App::registerDeformPipe(const std::string& name, const DeformPipeConfig& config) {
+        Assets::registerDeformPipe(gameWorld_, name, config);
+        return *this;
+    }
+
+    App& App::unregisterDeformPipe(const std::string& name) {
+        Assets::unregisterDeformPipe(gameWorld_, name);
+        return *this;
+    }
+
     App& App::setRayGenShader(const std::string& shaderPath) {
         Assets::setRayGenShader(gameWorld_, shaderPath);
         return *this;

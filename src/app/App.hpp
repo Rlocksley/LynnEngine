@@ -18,6 +18,7 @@
 #include "component/Light.hpp"
 #include "component/Mesh.hpp"
 #include "component/LodSettings.hpp"
+#include "component/Deformer.hpp"
 #include "component/InputState.hpp"
 #include "modul/EcsRequestPhaseModule.hpp"
 #include "modul/TransformModule.hpp"
@@ -41,9 +42,11 @@ namespace Lynn {
         App(const App&) = delete;
         App& operator=(const App&) = delete;
 
-        // ---- LuEngine-parity MeshPipe registration (backed by unified RT pipeline + SBT) ----
+        // ---- LuEngine-parity MeshPipe & DeformPipe registration ----
         App& registerMeshPipe(const std::string& name, const RayTracingMeshPipelineConfig& config);
         App& unregisterMeshPipe(const std::string& name);
+        App& registerDeformPipe(const std::string& name, const DeformPipeConfig& config);
+        App& unregisterDeformPipe(const std::string& name);
 
         // ---- Ray Tracing global shaders & config ----
         App& setRayGenShader(const std::string& shaderPath);

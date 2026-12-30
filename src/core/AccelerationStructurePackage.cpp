@@ -24,12 +24,15 @@ namespace Lynn::Core {
 
     AccelerationStructurePackage::AccelerationStructurePackage(
         uint32_t maxMeshes,
+        uint32_t maxGeometryInfos,
         VkDeviceSize blasScratchBudgetBytes,
         const TransformPackage& transforms,
         const MeshPackage& meshes,
         const GeometryPackage& geometries,
         const IBufferResource& pipeInfoBuffer)
         : maxMeshes_(std::max(1u, maxMeshes)),
+          maxGeometryInfos_(std::max(1u, maxGeometryInfos)),
+          deformBitWords_((std::max(1u, maxGeometryInfos) + 31u) / 32u),
           scratchAlign_(std::max<VkDeviceSize>(256u, accelStructProps.minAccelerationStructureScratchOffsetAlignment)),
           blasScratchBudget_(std::max<VkDeviceSize>(4ull * 1024ull * 1024ull, blasScratchBudgetBytes)),
           tlasInstanceBuffer_(
@@ -44,11 +47,17 @@ namespace Lynn::Core {
               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
               16u,
               MAX_FRAMES_IN_FLIGHT),
-          lodCountersBuffer_(8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
+          lodCountersBuffer_(8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+          deformGeoMapBuffer_(std::max(1u, maxGeometryInfos), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+          activeDeformBitsBuffer_((std::max(1u, maxGeometryInfos) + 31u) / 32u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+          latestActiveDeformBits_((std::max(1u, maxGeometryInfos) + 31u) / 32u, 0u) {
 
         for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; ++f) {
             std::memset(lodCountersBuffer_.data(f), 0, sizeof(uint32_t) * 8u);
+            std::fill_n(deformGeoMapBuffer_.data(f), maxGeometryInfos_, INVALID_INDEX);
+            std::memset(activeDeformBitsBuffer_.data(f), 0, sizeof(uint32_t) * deformBitWords_);
             lodCountersSubmitted_[f] = false;
+            deformBitsSubmitted_[f] = false;
 
             blasScratchBuffers_[f] = std::make_shared<Buffer<uint8_t>>(
                 static_cast<uint32_t>(blasScratchBudget_),
@@ -184,6 +193,8 @@ namespace Lynn::Core {
             .addStorageBuffer(4u, tlasInstanceBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
             .addStorageBuffer(5u, meshLodRuntimeBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
             .addStorageBuffer(6u, lodCountersBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
+            .addStorageBuffer(7u, deformGeoMapBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
+            .addStorageBuffer(8u, activeDeformBitsBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
             .addPushConstantRange(VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(TlasBuildPushConstants))
             .build();
 
@@ -256,7 +267,22 @@ namespace Lynn::Core {
         if (infoId >= blasEntries_.size()) {
             blasEntries_.resize(static_cast<size_t>(infoId) + 1);
         }
-        blasEntries_[infoId] = BlasEntry{handle, std::move(storage), blasAddr, true, allowUpdate};
+        const VkDeviceSize alignedBuildScratch  = alignUp(std::max<VkDeviceSize>(256u, sizes.buildScratchSize), scratchAlign_);
+        const VkDeviceSize alignedUpdateScratch = alignUp(std::max<VkDeviceSize>(256u, sizes.updateScratchSize), scratchAlign_);
+        blasEntries_[infoId] = BlasEntry{
+            .handle            = handle,
+            .storage           = std::move(storage),
+            .address           = blasAddr,
+            .vertexAddress     = info.vertexAddress,
+            .indexAddress      = info.indexAddress,
+            .vertexCount       = info.vertexCount,
+            .primitiveCount    = primitiveCount,
+            .buildScratchSize  = alignedBuildScratch,
+            .updateScratchSize = alignedUpdateScratch,
+            .alive             = true,
+            .allowUpdate       = allowUpdate,
+            .builtOnce         = false
+        };
 
         // Immediately publish BLAS address into GeometryInfo BEFORE Stage 1 copies it!
         geometries.setBlasAddress(infoId, blasAddr);
@@ -267,11 +293,40 @@ namespace Lynn::Core {
             .indexAddress     = info.indexAddress,
             .vertexCount      = info.vertexCount,
             .primitiveCount   = primitiveCount,
-            .buildScratchSize = alignUp(sizes.buildScratchSize, scratchAlign_),
+            .buildScratchSize = alignedBuildScratch,
             .allowUpdate      = allowUpdate,
             .dstHandle        = handle
         });
         markTlasDirty();
+    }
+
+    void AccelerationStructurePackage::setDeformGeoRedirect(
+        uint32_t frameIndex, GeometryInfoId baseId, GeometryInfoId deformedFrameId) {
+        if (baseId >= maxGeometryInfos_) return;
+        deformGeoMapBuffer_.data(frameIndex % MAX_FRAMES_IN_FLIGHT)[baseId] = deformedFrameId;
+    }
+
+    void AccelerationStructurePackage::clearDeformGeoRedirect(GeometryInfoId baseId) {
+        if (baseId >= maxGeometryInfos_) return;
+        for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+            deformGeoMapBuffer_.data(f)[baseId] = INVALID_INDEX;
+        }
+    }
+
+    void AccelerationStructurePackage::processDeformActiveBitsReadback(uint32_t frameIndex) {
+        if (!deformBitsSubmitted_[frameIndex]) return;
+        const uint32_t* src = activeDeformBitsBuffer_.data(frameIndex);
+        std::memcpy(latestActiveDeformBits_.data(), src, sizeof(uint32_t) * deformBitWords_);
+        hasDeformActiveBitsSnapshot_ = true;
+        deformBitsSubmitted_[frameIndex] = false;
+    }
+
+    bool AccelerationStructurePackage::isDeformGeoActive(GeometryInfoId baseId) const {
+        if (!hasDeformActiveBitsSnapshot_) return true;
+        if (baseId >= maxGeometryInfos_) return false;
+        const uint32_t word = baseId >> 5u;
+        const uint32_t bit  = 1u << (baseId & 31u);
+        return (latestActiveDeformBits_[word] & bit) != 0u;
     }
 
     void AccelerationStructurePackage::onGeometryRemoved(
@@ -400,12 +455,14 @@ namespace Lynn::Core {
         return anyCompacted;
     }
 
-    void AccelerationStructurePackage::recordBlasBuildsAndCompactions(
+    bool AccelerationStructurePackage::recordBlasBuildsAndCompactions(
         uint32_t frameIndex, const Command& cmd, DeferredDeletionQueue& deletionQueue) {
         auto& scratchBuf = blasScratchBuffers_[frameIndex];
+        bool builtAny = false;
 
         // 1. Batched budgeted BLAS builds (per-frame scratch arena eliminates cross-frame scratch races!)
         if (!pendingBuilds_.empty()) {
+            builtAny = true;
             const VkDeviceSize neededMin = alignUp(pendingBuilds_.front().buildScratchSize, scratchAlign_);
             if (neededMin > scratchBuf->byteSize) {
                 auto oldScratch = std::move(scratchBuf);
@@ -473,6 +530,9 @@ namespace Lynn::Core {
                 rangeInfos[i].primitiveCount = b.primitiveCount;
                 rangePtrs[i] = &rangeInfos[i];
 
+                if (b.infoId < blasEntries_.size() && blasEntries_[b.infoId].alive) {
+                    blasEntries_[b.infoId].builtOnce = true;
+                }
                 if (!b.allowUpdate) {
                     inFlightQueries_[frameIndex].push_back({b.infoId, static_cast<uint32_t>(compactHandles.size()), b.dstHandle});
                     compactHandles.push_back(b.dstHandle);
@@ -507,6 +567,123 @@ namespace Lynn::Core {
         }
 
         // Compaction copies are already executed and committed in processCompactionReadbacks()
+        return builtAny;
+    }
+
+    void AccelerationStructurePackage::recordDynamicBlasRefits(
+        uint32_t frameIndex,
+        const std::vector<BlasRefitRequest>& requests,
+        bool insertPreBarrier,
+        const Command& cmd,
+        DeferredDeletionQueue& deletionQueue) {
+        if (requests.empty()) return;
+
+        // Filter to alive updatable BLASes that already completed their initial build
+        std::vector<BlasRefitRequest> valid;
+        valid.reserve(requests.size());
+        VkDeviceSize maxSingleScratch = 0u;
+        for (const auto& r : requests) {
+            if (r.infoId == INVALID_INDEX || r.infoId >= blasEntries_.size()) continue;
+            const BlasEntry& e = blasEntries_[r.infoId];
+            if (!e.alive || !e.allowUpdate || !e.builtOnce) continue;
+            const VkDeviceSize need = r.forceFullRebuild ? e.buildScratchSize : e.updateScratchSize;
+            maxSingleScratch = std::max(maxSingleScratch, need);
+            valid.push_back(r);
+        }
+        if (valid.empty()) return;
+
+        auto& scratchBuf = blasScratchBuffers_[frameIndex];
+        if (maxSingleScratch > scratchBuf->byteSize) {
+            auto oldScratch = std::move(scratchBuf);
+            deletionQueue.enqueue(frameIndex, [b = std::move(oldScratch)]() mutable { b.reset(); });
+            blasScratchBudget_ = std::max(blasScratchBudget_ * 2u, maxSingleScratch);
+            scratchBuf = std::make_shared<Buffer<uint8_t>>(
+                static_cast<uint32_t>(blasScratchBudget_),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                scratchAlign_);
+        }
+
+        if (insertPreBarrier) {
+            recordMemoryBarrier2(cmd.vkCommandBuffer,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        }
+
+        size_t cursor = 0u;
+        while (cursor < valid.size()) {
+            if (cursor > 0u) {
+                // Scratch reuse barrier between sub-batches
+                recordMemoryBarrier2(cmd.vkCommandBuffer,
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            }
+
+            std::vector<VkAccelerationStructureGeometryKHR> geoms;
+            std::vector<VkAccelerationStructureBuildGeometryInfoKHR> buildInfos;
+            std::vector<VkAccelerationStructureBuildRangeInfoKHR> rangeInfos;
+            VkDeviceSize scratchOff = 0u;
+
+            while (cursor < valid.size()) {
+                const auto& r = valid[cursor];
+                const BlasEntry& e = blasEntries_[r.infoId];
+                const VkDeviceSize need = alignUp(r.forceFullRebuild ? e.buildScratchSize : e.updateScratchSize, scratchAlign_);
+                if (!buildInfos.empty() && scratchOff + need > scratchBuf->byteSize) break;
+
+                VkAccelerationStructureGeometryTrianglesDataKHR tri{};
+                tri.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+                tri.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+                tri.vertexData.deviceAddress = e.vertexAddress;
+                tri.vertexStride = sizeof(Vertex::Mesh);
+                tri.maxVertex = e.vertexCount - 1u;
+                tri.indexType = VK_INDEX_TYPE_UINT32;
+                tri.indexData.deviceAddress = e.indexAddress;
+
+                VkAccelerationStructureGeometryKHR g{};
+                g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+                g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+                g.geometry.triangles = tri;
+                geoms.push_back(g);
+
+                VkAccelerationStructureBuildGeometryInfoKHR bi{};
+                bi.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+                bi.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+                bi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                           VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+                bi.mode = r.forceFullRebuild
+                    ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+                    : VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+                bi.srcAccelerationStructure = r.forceFullRebuild ? VK_NULL_HANDLE : e.handle;
+                bi.dstAccelerationStructure = e.handle;
+                bi.geometryCount = 1u;
+                bi.scratchData.deviceAddress = scratchBuf->address + scratchOff;
+                buildInfos.push_back(bi);
+
+                VkAccelerationStructureBuildRangeInfoKHR ri{};
+                ri.primitiveCount = e.primitiveCount;
+                rangeInfos.push_back(ri);
+
+                scratchOff += need;
+                ++cursor;
+            }
+
+            std::vector<const VkAccelerationStructureBuildRangeInfoKHR*> rangePtrs(buildInfos.size());
+            for (size_t i = 0; i < buildInfos.size(); ++i) {
+                buildInfos[i].pGeometries = &geoms[i];
+                rangePtrs[i] = &rangeInfos[i];
+            }
+
+            rtProcs.vkCmdBuildAccelerationStructuresKHR(
+                cmd.vkCommandBuffer,
+                static_cast<uint32_t>(buildInfos.size()),
+                buildInfos.data(),
+                rangePtrs.data());
+        }
     }
 
     void AccelerationStructurePackage::processLodTelemetryReadback(uint32_t frameIndex) {
@@ -570,8 +747,9 @@ namespace Lynn::Core {
 
         const uint32_t clampedCount = std::min(meshHighWater, maxMeshes_);
 
-        // Reset this frame's retired counter slot on CPU BEFORE vkQueueSubmit (zero GPU stall)
+        // Reset this frame's retired counter & active-deform bitmask slots on CPU BEFORE vkQueueSubmit (zero GPU stall)
         std::memset(lodCountersBuffer_.data(frameIndex), 0, sizeof(uint32_t) * 8u);
+        std::memset(activeDeformBitsBuffer_.data(frameIndex), 0, sizeof(uint32_t) * deformBitWords_);
 
         if (clampedCount > 0u) {
             const float fovTan = 2.0f * std::tan(std::clamp(fovRadians, 0.05f, 3.0f) * 0.5f);
@@ -590,7 +768,7 @@ namespace Lynn::Core {
                 tlasBuildDescrSet_.getVkPipelineLayout(), 0u, 1u, &ds, 0u, nullptr);
             vkCmdDispatch(cmd.vkCommandBuffer, (clampedCount + 63u) / 64u, 1u, 1u);
 
-            // Synchronize tlasInstanceBuffer -> AS Build, meshLodRuntimeBuffer -> RT Shaders, lodCounters -> Host readback
+            // Synchronize tlasInstanceBuffer -> AS Build, meshLodRuntimeBuffer -> RT Shaders, lodCounters/deformBits -> Host readback
             recordMemoryBarrier2(cmd.vkCommandBuffer,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -602,6 +780,7 @@ namespace Lynn::Core {
                 VK_ACCESS_2_HOST_READ_BIT);
 
             lodCountersSubmitted_[frameIndex] = true;
+            deformBitsSubmitted_[frameIndex]  = true;
         }
 
         VkAccelerationStructureGeometryInstancesDataKHR instData{};

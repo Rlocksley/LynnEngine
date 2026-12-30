@@ -6,10 +6,12 @@
 //   4. 10,000-cube instancing stress test sharing 1 compacted BLAS
 //   5. Dynamic ProcTex 8-slot PBR material + FP16 HDR Sky register/unregister leak test (6 cycles)
 //   6. Dynamic 4-tier QEM + Analytic LOD chain register/unregister + multi-tier selection leak test (6 cycles)
+//   7. Dynamic GPU Compute Deformation (shared asset + per-instance subrange + Aux SSBO + auto-normals + BLAS refit) leak test (6 cycles)
 #include <app/App.hpp>
 #include <proctex/ProcTex.hpp>
 #include <shape/ProceduralShapes.hpp>
 #include <shape/MeshSimplifier.hpp>
+#include <cstring>
 
 using namespace Lynn;
 
@@ -21,11 +23,13 @@ namespace {
         Core::VramStats vramAfterInstanceStress{};
         Core::VramStats vramAfterProcTexSoak{};
         Core::VramStats vramAfterLodSoak{};
+        Core::VramStats vramAfterDeformSoak{};
         Core::LodStats  peakLodStats{};
         uint32_t modelCyclesCompleted{0u};
         uint32_t pipeCyclesCompleted{0u};
         uint32_t procTexCyclesCompleted{0u};
         uint32_t lodCyclesCompleted{0u};
+        uint32_t deformCyclesCompleted{0u};
         bool     instancingCompleted{false};
         bool     finished{false};
     };
@@ -57,6 +61,10 @@ struct SoakDriver {
         LodRender,
         LodUnregister,
         LodFlush,
+        DeformRegister,
+        DeformRender,
+        DeformUnregister,
+        DeformFlush,
         Done
     };
 
@@ -68,6 +76,11 @@ struct SoakDriver {
         ProcTex::RegisteredMaterialSet activeMatSet{};
         flecs::entity activeSky{};
         std::string activeLodGeoName{};
+        std::string activeDeformWaterName{};
+        std::string activeDeformBannerName{};
+        std::string activeDeformPipeWater{};
+        std::string activeDeformPipeCloth{};
+        flecs::entity activeDeformWaterGeo{};
     };
 
     explicit SoakDriver(flecs::world& world) {
@@ -438,6 +451,145 @@ struct SoakDriver {
                                 std::cout << "[Soak] Post-LodSoak (" << st.cycle << " cycles) VRAM: allocs="
                                           << gReport.vramAfterLodSoak.allocationCount
                                           << " bytes=" << gReport.vramAfterLodSoak.allocationBytes << std::endl;
+                                st.cycle = 0u;
+                                st.phase = Phase::DeformRegister;
+                            }
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::DeformRegister: {
+                        const uint32_t cyc = st.cycle;
+                        DeferWorldAction(w, [&st, cyc](flecs::world& ww) {
+                            st.activeDeformPipeWater  = "DeformPipe::SoakWater_" + std::to_string(cyc);
+                            st.activeDeformPipeCloth  = "DeformPipe::SoakCloth_" + std::to_string(cyc);
+                            st.activeDeformWaterName  = "Mesh::SoakDeformWater_" + std::to_string(cyc);
+                            st.activeDeformBannerName = "Mesh::SoakDeformBanner_" + std::to_string(cyc);
+
+                            auto dpWater = Assets::registerDeformPipe(ww, st.activeDeformPipeWater, {
+                                .computeShader    = "shader/deform_wave_pde.comp.spv",
+                                .recomputeNormals = false
+                            });
+                            auto dpCloth = Assets::registerDeformPipe(ww, st.activeDeformPipeCloth, {
+                                .computeShader    = "shader/deform_cloth_wind.comp.spv",
+                                .recomputeNormals = true
+                            });
+
+                            constexpr uint32_t kSegs = 48u;
+                            constexpr uint32_t kCols = kSegs + 1u;
+                            const uint32_t auxBytes  = (1u + 2u * kCols * kCols) * static_cast<uint32_t>(sizeof(glm::vec4));
+                            auto grid = Shape::Procedural::createSubdividedGrid(16.0f, 16.0f, kSegs, kSegs, 4.0f, 0.05f);
+                            auto mWater = Assets::registerMeshGeometry(
+                                ww, st.activeDeformWaterName, std::move(grid.vertices), std::move(grid.indices), true);
+                            st.activeDeformWaterGeo = mWater;
+
+                            Component::DeformPass pdePass{};
+                            pdePass.pipe      = dpWater;
+                            pdePass.params[0] = {0.19f, 0.992f, 0.9f, 0.8f};
+                            pdePass.params[1] = {0.5f, 0.5f, 0.04f, 0.08f};
+                            pdePass.params[2] = {16.0f, 16.0f, 0.0f, 0.0f};
+                            mWater.set<Component::Deformer>({
+                                .passes          = {pdePass},
+                                .auxSizeBytes    = auxBytes,
+                                .gridDims        = {kCols, kCols},
+                                .rebuildInterval = 6u
+                            });
+
+                            auto pipeBasic = ww.lookup("MeshPipe::Basic");
+                            auto waterEnt = ww.entity(("SoakWater_" + std::to_string(cyc)).c_str())
+                                .add<Component::TransformGpu>()
+                                .add<Component::Static>()
+                                .set<Component::Transform>({.position = {0.0f, -1.5f, -4.0f}});
+                            waterEnt.child()
+                                .set<Component::Mesh>({.mesh = mWater, .pipeline = pipeBasic, .twoSided = true})
+                                .set<Component::Material>({.albedo = {0.2f, 0.7f, 0.9f, 1.0f}, .roughness = 0.08f});
+                            st.spawned.push_back(waterEnt);
+
+                            // Spawn 10 unique per-instance subrange-deformed Pole+Banners sharing ONE rest-pose mesh!
+                            auto pb = Shape::Procedural::createPoleAndBanner(4.0f, 0.08f, 2.0f, 1.2f, 20u, 10u);
+                            auto mBanner = Assets::registerMeshGeometry(
+                                ww, st.activeDeformBannerName, std::move(pb.mesh.vertices), std::move(pb.mesh.indices), false);
+
+                            for (int i = 0; i < 10; ++i) {
+                                auto be = ww.entity(("SoakBanner_" + std::to_string(cyc) + "_" + std::to_string(i)).c_str())
+                                    .add<Component::TransformGpu>()
+                                    .add<Component::Static>()
+                                    .set<Component::Transform>({.position = {(static_cast<float>(i) - 4.5f) * 2.5f, -1.5f, -9.0f}});
+                                Component::DeformPass cPass{};
+                                cPass.pipe             = dpCloth;
+                                cPass.subrangeOffset   = pb.deformVertexOffset;
+                                cPass.subrangeCount    = pb.deformVertexCount;
+                                cPass.recomputeNormals = true;
+                                cPass.params[0]        = {3.0f, 0.35f, static_cast<float>(i) * 0.7f, 2.0f};
+                                be.child()
+                                    .set<Component::Mesh>({.mesh = mBanner, .pipeline = pipeBasic, .twoSided = true})
+                                    .set<Component::Material>({.albedo = {0.9f, 0.35f, 0.25f, 1.0f}, .roughness = 0.35f})
+                                    .set<Component::Deformer>({
+                                        .passes          = {cPass},
+                                        .rebuildInterval = 6u
+                                    });
+                                st.spawned.push_back(be);
+                            }
+                        });
+                        st.phase = Phase::DeformRender;
+                        st.phaseTicks = 0u;
+                        break;
+                    }
+
+                    case Phase::DeformRender:
+                        // Inject live Aux SSBO splash upload mid-flight to exercise staging & SyncVal!
+                        if (st.phaseTicks == 4u && st.activeDeformWaterGeo.is_valid()) {
+                            const glm::vec4 splash(0.45f, 0.55f, 0.05f, 0.65f);
+                            std::vector<uint8_t> bytes(sizeof(glm::vec4));
+                            std::memcpy(bytes.data(), &splash, sizeof(glm::vec4));
+                            Assets::updateDeformAuxData(w, st.activeDeformWaterGeo, std::move(bytes), 0u);
+                        }
+                        if (st.phaseTicks >= 16u) {
+                            st.phase = Phase::DeformUnregister;
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::DeformUnregister:
+                        DeferWorldAction(w, [&st](flecs::world& ww) {
+                            for (auto e : st.spawned) {
+                                if (e.is_valid()) e.destruct();
+                            }
+                            st.spawned.clear();
+                            if (!st.activeDeformWaterName.empty()) {
+                                Assets::unregisterMeshGeometry(ww, st.activeDeformWaterName);
+                                st.activeDeformWaterName.clear();
+                            }
+                            if (!st.activeDeformBannerName.empty()) {
+                                Assets::unregisterMeshGeometry(ww, st.activeDeformBannerName);
+                                st.activeDeformBannerName.clear();
+                            }
+                            if (!st.activeDeformPipeWater.empty()) {
+                                Assets::unregisterDeformPipe(ww, st.activeDeformPipeWater);
+                                st.activeDeformPipeWater.clear();
+                            }
+                            if (!st.activeDeformPipeCloth.empty()) {
+                                Assets::unregisterDeformPipe(ww, st.activeDeformPipeCloth);
+                                st.activeDeformPipeCloth.clear();
+                            }
+                            st.activeDeformWaterGeo = flecs::entity();
+                        });
+                        ++st.cycle;
+                        gReport.deformCyclesCompleted = st.cycle;
+                        st.phase = Phase::DeformFlush;
+                        st.phaseTicks = 0u;
+                        break;
+
+                    case Phase::DeformFlush:
+                        if (st.phaseTicks >= 10u) {
+                            if (st.cycle < 6u) {
+                                st.phase = Phase::DeformRegister;
+                            } else {
+                                if (st.phaseTicks < 25u) break;
+                                gReport.vramAfterDeformSoak = Core::getVramStats();
+                                std::cout << "[Soak] Post-DeformSoak (" << st.cycle << " cycles) VRAM: allocs="
+                                          << gReport.vramAfterDeformSoak.allocationCount
+                                          << " bytes=" << gReport.vramAfterDeformSoak.allocationBytes << std::endl;
                                 st.phase = Phase::Done;
                                 gReport.finished = true;
                                 Core::isRunning.store(false, std::memory_order_release);
@@ -501,6 +653,8 @@ int main(int argc, char** argv) {
                                     - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
     const int64_t allocDeltaLod     = static_cast<int64_t>(gReport.vramAfterLodSoak.allocationCount)
                                     - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
+    const int64_t allocDeltaDeform  = static_cast<int64_t>(gReport.vramAfterDeformSoak.allocationCount)
+                                    - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
 
     std::cout << "=== Verification Summary ===" << std::endl;
     std::cout << "  Completed all soak phases : " << (gReport.finished ? "YES" : "NO") << std::endl;
@@ -509,6 +663,7 @@ int main(int argc, char** argv) {
     std::cout << "  10K-cube instancing test  : " << (gReport.instancingCompleted ? "PASS" : "FAIL") << std::endl;
     std::cout << "  ProcTex 8-slot+Sky cycles : " << gReport.procTexCyclesCompleted << std::endl;
     std::cout << "  4-Tier LOD chain cycles   : " << gReport.lodCyclesCompleted << std::endl;
+    std::cout << "  GPU Deform + Refit cycles : " << gReport.deformCyclesCompleted << std::endl;
     std::cout << "  Vulkan validation errors  : " << valErrors << std::endl;
     std::cout << "  Vulkan validation warnings: " << valWarnings << std::endl;
     std::cout << "  VMA alloc delta (models)  : " << allocDeltaModel << std::endl;
@@ -516,6 +671,7 @@ int main(int argc, char** argv) {
     std::cout << "  VMA alloc delta (10K inst): " << allocDeltaInst << std::endl;
     std::cout << "  VMA alloc delta (ProcTex) : " << allocDeltaProcTex << std::endl;
     std::cout << "  VMA alloc delta (LOD)     : " << allocDeltaLod << std::endl;
+    std::cout << "  VMA alloc delta (Deform)  : " << allocDeltaDeform << std::endl;
 
     const bool pass = gReport.finished
                    && gReport.modelCyclesCompleted >= 15u
@@ -523,13 +679,15 @@ int main(int argc, char** argv) {
                    && gReport.instancingCompleted
                    && gReport.procTexCyclesCompleted >= 6u
                    && gReport.lodCyclesCompleted >= 6u
+                   && gReport.deformCyclesCompleted >= 6u
                    && valErrors == 0u
                    && valWarnings == 0u
                    && std::abs(allocDeltaModel)   <= 2
                    && std::abs(allocDeltaPipe)    <= 2
                    && std::abs(allocDeltaInst)    <= 2
                    && std::abs(allocDeltaProcTex) <= 2
-                   && std::abs(allocDeltaLod)     <= 2;
+                   && std::abs(allocDeltaLod)     <= 2
+                   && std::abs(allocDeltaDeform)  <= 2;
 
     std::cout << (pass ? ">>> ALL VERIFICATION GATES PASSED <<<" : ">>> VERIFICATION FAILED <<<") << std::endl;
     return pass ? 0 : 1;

@@ -175,4 +175,45 @@ namespace Lynn::Shape::Procedural {
         uint32_t subdivisionsLod0 = 1u,
         const glm::vec4& screenThresholds = {0.22f, 0.10f, 0.040f, 0.003f});
 
+    // =========================================================================
+    // Deformable 2D Surface Grids & Subrange Combined Meshes (Water / Cloth / Terrain)
+    // =========================================================================
+
+    // Subdivided XZ plane grid with smooth edge feathering in vertex.color.a (0 at rim, 1 inside) for water / PDE waves!
+    MeshData createSubdividedGrid(
+        float width = 32.0f,
+        float depth = 32.0f,
+        uint32_t segsX = 128u,
+        uint32_t segsZ = 128u,
+        float uvRepeat = 6.0f,
+        float edgeFadeFraction = 0.06f);
+
+    // 3-tier LOD subdivided grid chain (dense waves near camera, lighter grid at distance)
+    MeshLodChain createSubdividedGridLodChain(
+        float width = 32.0f,
+        float depth = 32.0f,
+        uint32_t segsXLod0 = 160u,
+        uint32_t segsZLod0 = 160u,
+        float uvRepeat = 6.0f,
+        float edgeFadeFraction = 0.06f,
+        const glm::vec4& screenThresholds = {0.65f, 0.28f, 0.08f, 0.0f});
+
+    // Combined mesh carrying exact subrange metadata for partial-buffer GPU deformation!
+    struct SubrangeMeshData {
+        MeshData mesh{};
+        uint32_t rigidVertexCount{0u};
+        uint32_t deformVertexOffset{0u};
+        uint32_t deformVertexCount{0u};
+    };
+
+    // Single mesh combining a rigid vertical flagpole + finial ([0..rigidVertexCount)) with a subdivided waving banner
+    // cloth ([deformVertexOffset..+deformVertexCount)), pinned smoothly via vertex.color.a (0 at pole -> 1 at tail)!
+    SubrangeMeshData createPoleAndBanner(
+        float poleHeight = 5.4f,
+        float poleRadius = 0.085f,
+        float bannerWidth = 2.6f,
+        float bannerHeight = 1.45f,
+        uint32_t clothSegsX = 36u,
+        uint32_t clothSegsY = 18u);
+
 } // namespace Lynn::Shape::Procedural

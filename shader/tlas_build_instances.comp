@@ -125,6 +125,14 @@ layout(set = 0, binding = 6, scalar) buffer LodCountersBuffer {
     uint counts[8]; // [0..3]=LOD0..3, [4]=shadowOnly, [5]=fullyCulled, [6]=totalActive
 } lodCounters;
 
+layout(set = 0, binding = 7, scalar) readonly buffer DeformGeoMapBuffer {
+    uint frameGeoIds[]; // Per-frame redirect: baseGeoId -> deformed frameGeoId (or INVALID_INDEX if static)
+} uDeformGeoMap;
+
+layout(set = 0, binding = 8, scalar) buffer ActiveDeformBitsBuffer {
+    uint bits[]; // Zero-stall GPU visibility bitmask for LOD & cull-aware deformation skipping!
+} uActiveDeformBits;
+
 layout(push_constant) uniform PushConstants {
     vec4  camPosAndFovTan; // xyz=camera pos, w=2*tan(fovY*0.5)
     uint  meshHighWater;
@@ -222,6 +230,13 @@ void main() {
         chosenGeoId = m.geometryInfoId;
         chosenLod = 0u;
     }
+
+    // Redirect deformable geometries to this frame's double-buffered deformed vertex slice + BLAS!
+    uint origChosenGeoId = chosenGeoId;
+    uint deformedGeoId   = uDeformGeoMap.frameGeoIds[origChosenGeoId];
+    if (deformedGeoId != INVALID_INDEX && infos[deformedGeoId].blasAddress != uint64_t(0)) {
+        chosenGeoId = deformedGeoId;
+    }
     GeometryInfo activeGeo = infos[chosenGeoId];
 
     // 4. Omnidirectional 3-tier Ray-Type Culling (0=Visible, 1=ShadowOnly, 2=FullyCulled)
@@ -243,6 +258,11 @@ void main() {
         if (cullTier == 1u && (m.flags & MESH_FLAG_CAST_SHADOW) == 0u) {
             cullTier = 2u;
         }
+    }
+
+    // Mark active deformable base LOD tier so DeformPackage skips culled/inactive tiers automatically!
+    if (cullTier < 2u && deformedGeoId != INVALID_INDEX) {
+        atomicOr(uActiveDeformBits.bits[origChosenGeoId >> 5u], 1u << (origChosenGeoId & 31u));
     }
 
     // Publish lock-step GeometryInfoId + updated hysteresis state for this frame's RT pass

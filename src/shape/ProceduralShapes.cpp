@@ -1373,4 +1373,150 @@ namespace Lynn::Shape::Procedural {
         return c;
     }
 
+    // =========================================================================
+    // Deformable 2D Surface Grids & Subrange Combined Meshes
+    // =========================================================================
+
+    MeshData createSubdividedGrid(
+        float width, float depth, uint32_t segsX, uint32_t segsZ,
+        float uvRepeat, float edgeFadeFraction) {
+        segsX = std::max(2u, segsX);
+        segsZ = std::max(2u, segsZ);
+        const uint32_t cols = segsX + 1u;
+        const uint32_t rows = segsZ + 1u;
+
+        MeshData out;
+        out.vertices.reserve(static_cast<size_t>(cols) * rows);
+        out.indices.reserve(static_cast<size_t>(segsX) * segsZ * 6u);
+
+        const float halfW = width * 0.5f;
+        const float halfD = depth * 0.5f;
+        const float fade  = std::clamp(edgeFadeFraction, 0.0f, 0.45f);
+
+        for (uint32_t z = 0u; z < rows; ++z) {
+            const float vz = static_cast<float>(z) / static_cast<float>(segsZ);
+            const float pz = -halfD + vz * depth;
+            for (uint32_t x = 0u; x < cols; ++x) {
+                const float ux = static_cast<float>(x) / static_cast<float>(segsX);
+                const float px = -halfW + ux * width;
+
+                float alphaWeight = 1.0f;
+                if (fade > 1e-4f) {
+                    const float dEdge = std::min(std::min(ux, 1.0f - ux), std::min(vz, 1.0f - vz));
+                    const float t = std::clamp(dEdge / fade, 0.0f, 1.0f);
+                    alphaWeight = t * t * (3.0f - 2.0f * t);
+                }
+
+                Vertex::Mesh v{};
+                v.position = {px, 0.0f, pz};
+                v.normal   = {0.0f, 1.0f, 0.0f};
+                v.tangent  = {1.0f, 0.0f, 0.0f, 1.0f};
+                v.color    = {1.0f, 1.0f, 1.0f, alphaWeight};
+                v.texCoord = {ux * uvRepeat, vz * uvRepeat};
+                out.vertices.push_back(v);
+            }
+        }
+
+        for (uint32_t z = 0u; z < segsZ; ++z) {
+            for (uint32_t x = 0u; x < segsX; ++x) {
+                const uint32_t i0 = z * cols + x;
+                const uint32_t i1 = i0 + 1u;
+                const uint32_t i2 = i0 + cols;
+                const uint32_t i3 = i2 + 1u;
+                // CCW winding viewed from +Y so geometric normal points strictly +Y!
+                out.indices.push_back(i0);
+                out.indices.push_back(i2);
+                out.indices.push_back(i1);
+                out.indices.push_back(i1);
+                out.indices.push_back(i2);
+                out.indices.push_back(i3);
+            }
+        }
+        return out;
+    }
+
+    MeshLodChain createSubdividedGridLodChain(
+        float width, float depth, uint32_t segsXLod0, uint32_t segsZLod0,
+        float uvRepeat, float edgeFadeFraction, const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t sx0 = std::max(16u, segsXLod0);
+        const uint32_t sz0 = std::max(16u, segsZLod0);
+        c.levels.push_back(createSubdividedGrid(width, depth, sx0, sz0, uvRepeat, edgeFadeFraction));
+        c.levels.push_back(createSubdividedGrid(width, depth, std::max(8u, sx0 / 2u), std::max(8u, sz0 / 2u), uvRepeat, edgeFadeFraction));
+        c.levels.push_back(createSubdividedGrid(width, depth, std::max(4u, sx0 / 4u), std::max(4u, sz0 / 4u), uvRepeat, edgeFadeFraction));
+        return c;
+    }
+
+    SubrangeMeshData createPoleAndBanner(
+        float poleHeight, float poleRadius,
+        float bannerWidth, float bannerHeight,
+        uint32_t clothSegsX, uint32_t clothSegsY) {
+        clothSegsX = std::max(4u, clothSegsX);
+        clothSegsY = std::max(2u, clothSegsY);
+
+        SubrangeMeshData res{};
+        MeshBuilder rigid;
+        // Rigid vertical metallic pole + stepped base plinth + crown finial sphere (vertices [0..rigidVertexCount))
+        rigid.append(createSteppedZiggurat(2u, poleRadius * 4.5f, poleRadius * 2.2f, 0.35f, 8u));
+        MeshData shaft;
+        appendStrut(shaft, {0.0f, 0.30f, 0.0f}, {0.0f, poleHeight, 0.0f}, poleRadius, 12u);
+        computeMeshTangents(shaft.vertices, shaft.indices);
+        rigid.append(shaft);
+        rigid.append(Shape::createSphere(poleRadius * 2.1f, 16u, 10u),
+            glm::translate(glm::mat4(1.0f), {0.0f, poleHeight + poleRadius * 1.4f, 0.0f}));
+
+        res.mesh = rigid.build();
+        for (auto& v : res.mesh.vertices) {
+            v.color = {0.82f, 0.84f, 0.88f, 0.0f};
+        }
+        res.rigidVertexCount   = static_cast<uint32_t>(res.mesh.vertices.size());
+        res.deformVertexOffset = res.rigidVertexCount;
+
+        const uint32_t cols = clothSegsX + 1u;
+        const uint32_t rows = clothSegsY + 1u;
+        const float yTop = poleHeight - 0.12f;
+        const float yBot = yTop - bannerHeight;
+
+        const uint32_t baseV = static_cast<uint32_t>(res.mesh.vertices.size());
+        res.mesh.vertices.reserve(baseV + static_cast<size_t>(cols) * rows);
+        res.mesh.indices.reserve(res.mesh.indices.size() + static_cast<size_t>(clothSegsX) * clothSegsY * 6u);
+
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float vy = static_cast<float>(r) / static_cast<float>(clothSegsY);
+            const float py = glm::mix(yBot, yTop, vy);
+            for (uint32_t c = 0u; c < cols; ++c) {
+                const float ux = static_cast<float>(c) / static_cast<float>(clothSegsX);
+                const float taper = 1.0f - 0.12f * ux * std::abs(vy - 0.5f) * 2.0f;
+                const float px = poleRadius + ux * bannerWidth * taper;
+
+                Vertex::Mesh v{};
+                v.position = {px, py, 0.0f};
+                v.normal   = {0.0f, 0.0f, 1.0f};
+                v.tangent  = {1.0f, 0.0f, 0.0f, 1.0f};
+                v.color    = {1.0f, 1.0f, 1.0f, ux};
+                v.texCoord = {ux, vy};
+                res.mesh.vertices.push_back(v);
+            }
+        }
+
+        for (uint32_t r = 0u; r < clothSegsY; ++r) {
+            for (uint32_t c = 0u; c < clothSegsX; ++c) {
+                const uint32_t i0 = baseV + r * cols + c;
+                const uint32_t i1 = i0 + 1u;
+                const uint32_t i2 = i0 + cols;
+                const uint32_t i3 = i2 + 1u;
+                res.mesh.indices.push_back(i0);
+                res.mesh.indices.push_back(i1);
+                res.mesh.indices.push_back(i2);
+                res.mesh.indices.push_back(i1);
+                res.mesh.indices.push_back(i3);
+                res.mesh.indices.push_back(i2);
+            }
+        }
+
+        res.deformVertexCount = static_cast<uint32_t>(res.mesh.vertices.size()) - res.deformVertexOffset;
+        return res;
+    }
+
 } // namespace Lynn::Shape::Procedural

@@ -7,6 +7,7 @@
 #include "component/TransformGpu.hpp"
 #include "component/Static.hpp"
 #include "component/LodSettings.hpp"
+#include "component/Deformer.hpp"
 #include "instance/MeshInstance.hpp"
 
 namespace Lynn {
@@ -21,6 +22,7 @@ namespace Lynn {
         };
 
         struct MeshGpuDirty {};
+        struct DeformerGpuDirty {};
     }
 
     namespace Module {
@@ -28,6 +30,7 @@ namespace Lynn {
             explicit Mesh(flecs::world& world) {
                 world.component<Component::Mesh>();
                 world.component<Component::LodSettings>();
+                world.component<Component::Deformer>();
 
                 // Order-independent dirty-tag observer pair (Flecs 4.1 safe!)
                 world.observer<const Component::Mesh, const Component::Material>()
@@ -145,6 +148,85 @@ namespace Lynn {
                     .event(flecs::OnRemove)
                     .each([](flecs::entity e, const Component::Mesh&) {
                         GetChannel(e.world()).send(EcsRequest::DestroyMesh{e.id()});
+                    });
+
+                // Order-independent observer + system for Component::Deformer (supports BOTH GeometryEntity & Mesh entities!)
+                world.observer<const Component::Deformer>()
+                    .event(flecs::OnAdd)
+                    .event(flecs::OnSet)
+                    .each([](flecs::entity e, const Component::Deformer&) {
+                        e.add<Component::DeformerGpuDirty>();
+                    });
+
+                world.observer<const Component::Deformer>()
+                    .event(flecs::OnRemove)
+                    .each([](flecs::entity e, const Component::Deformer&) {
+                        if (e.has<Component::Mesh>()) {
+                            GetChannel(e.world()).send(EcsRequest::DetachDeformer{e.id()});
+                        } else {
+                            bool hadMeshChild = false;
+                            e.children([&](flecs::entity child) {
+                                if (child.has<Component::Mesh>()) {
+                                    hadMeshChild = true;
+                                    GetChannel(e.world()).send(EcsRequest::DetachDeformer{child.id()});
+                                }
+                            });
+                            if (!hadMeshChild) {
+                                GetChannel(e.world()).send(EcsRequest::DetachDeformer{e.id()});
+                            }
+                        }
+                    });
+
+                world.system<const Component::Deformer>("EcsRequest::Deformer System")
+                    .with<Component::DeformerGpuDirty>()
+                    .kind(world.lookup("Lynn::Module::EcsRequestPhases::EcsRequestObjects3D"))
+                    .run([](flecs::iter& it) {
+                        std::vector<EcsRequest::EcsRequest> batch;
+                        while (it.next()) {
+                            auto deformers = it.field<const Component::Deformer>(0);
+                            for (int i = 0; i < it.count(); ++i) {
+                                auto entity = it.entity(i);
+                                const Component::Deformer& d = deformers[i];
+
+                                Core::DeformerDesc desc{};
+                                desc.auxSizeBytes    = d.auxSizeBytes;
+                                desc.gridDims        = d.gridDims;
+                                desc.rebuildInterval = d.rebuildInterval;
+                                desc.paused          = d.paused;
+                                desc.enabled         = d.enabled;
+                                desc.passes.reserve(d.passes.size());
+                                for (const auto& p : d.passes) {
+                                    Core::DeformPassDesc pd{};
+                                    pd.pipe             = p.pipe.id();
+                                    pd.subrangeOffset   = p.subrangeOffset;
+                                    pd.subrangeCount    = p.subrangeCount;
+                                    pd.maskTexture      = p.maskTexture.id();
+                                    pd.params           = p.params;
+                                    pd.recomputeNormals = p.recomputeNormals;
+                                    desc.passes.push_back(pd);
+                                }
+
+                                if (entity.has<Component::Mesh>()) {
+                                    batch.push_back(EcsRequest::AttachDeformer{entity.id(), true, std::move(desc)});
+                                } else {
+                                    bool sentToChild = false;
+                                    entity.children([&](flecs::entity child) {
+                                        if (child.has<Component::Mesh>()) {
+                                            sentToChild = true;
+                                            batch.push_back(EcsRequest::AttachDeformer{child.id(), true, desc});
+                                        }
+                                    });
+                                    if (!sentToChild) {
+                                        // Shared Asset Mode: attached directly to a registered GeometryEntity!
+                                        batch.push_back(EcsRequest::AttachDeformer{entity.id(), false, std::move(desc)});
+                                    }
+                                }
+                                entity.remove<Component::DeformerGpuDirty>();
+                            }
+                        }
+                        if (!batch.empty()) {
+                            GetChannel(it.world()).send(std::move(batch));
+                        }
                     });
             }
         };

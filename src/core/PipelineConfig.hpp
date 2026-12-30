@@ -9,6 +9,12 @@ namespace Lynn {
         std::string computeShader;
     };
 
+    struct DeformPipeConfig {
+        std::string name;                   // Named Flecs entity, e.g. "DeformPipe::GerstnerWater"
+        std::string computeShader;          // Compiled .comp.spv using shader/lynn_deform_common.glsl
+        bool        recomputeNormals{false}; // Default normal/tangent auto-recompute after this pass
+    };
+
     struct RayTracingMeshPipelineConfig {
         std::string name;                        // Named Flecs entity, e.g. "MeshPipe::Basic"
         std::string closestHitShader;            // Required: path to compiled .rchit.spv

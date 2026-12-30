@@ -38,6 +38,13 @@ for %%F in (
     demo_glass.rchit
     demo_iridescent.rchit
     demo_emissive_rune.rchit
+    deform_normals_accum.comp
+    deform_normals_finish.comp
+    deform_gerstner_water.comp
+    deform_wave_pde.comp
+    deform_cloth_wind.comp
+    deform_proctex_displace.comp
+    deform_water.rchit
 ) do (
     echo Compiling %%F ...
     "%GLSLC%" --target-env=vulkan1.3 -I "%DIR%" "%DIR%\%%F" -o "%DIR%\%%F.spv"
