@@ -23,6 +23,7 @@ const uint LYNN_MESH_ALPHA_TESTED   = 1u << 2;
 const uint LYNN_MESH_TWO_SIDED      = 1u << 3;
 
 const float LYNN_PI                 = 3.14159265359;
+const float LYNN_TWO_PI             = 6.28318530718;
 
 // ---- Standardized 64-byte RayPayload ABI (matches C++ RayPayloadAbi) ----
 struct RayPayload {
@@ -74,28 +75,30 @@ struct Transform {
     vec4 position;
 }; // 176 B (matches C++ Lynn::Core::Transform)
 
+// 144-byte 8-slot AAA PBR + RT Material (matches C++ Lynn::Core::Material)
 struct Material {
-    uvec4 textureIds;       // x=albedo, y=normal, z=roughness, w=metallic
-    vec4  albedo;
-    vec4  ambient;
-    vec4  emission;
-    float roughness;
-    float metallic;
-    uint  emissionTextureId;
-    uint  rtParamsPacked;   // unpackHalf2x16 -> (ior, reflectivity)
-}; // 80 B
+    uvec4 texIds0;          // offset   0: x=Albedo, y=Normal, z=ORM, w=Specular
+    uvec4 texIds1;          // offset  16: x=Anisotropy, y=SurfaceParams, z=Emission, w=Detail
+    vec4  albedo;           // offset  32: rgb=tint, a=opacity
+    vec4  ambient;          // offset  48: rgb=ambient, a=aoStrength
+    vec4  emission;         // offset  64: rgb=emissionTint, a=emissionIntensity
+    vec4  specularColor;    // offset  80: rgb=F0 tint, a=specularLevel (0.5 = 4% dielectric)
+    vec4  pbrParams;        // offset  96: x=roughness, y=metallic, z=ior, w=reflectivity
+    vec4  coatAnisoSubsurf; // offset 112: x=clearcoat, y=clearcoatRoughness, z=anisotropy, w=subsurface
+    vec4  uvDetailParams;   // offset 128: xy=uvScale, z=detailUvScale, w=normalStrength
+}; // 144 B
 
 struct Mesh {
     Material material;
-    uint     transformId;      // offset 80
-    uint     pipeId;           // offset 84
-    uint     geometryInfoId;   // offset 88
-    uint     valid;            // offset 92
-    uint     localTransformId; // offset 96
-    uint     flags;            // offset 100
-    uint     visibilityMask;   // offset 104
-    uint     _pad0;            // offset 108
-}; // 112 B (matches C++ Lynn::Core::Mesh)
+    uint     transformId;      // offset 144
+    uint     pipeId;           // offset 148
+    uint     geometryInfoId;   // offset 152
+    uint     valid;            // offset 156
+    uint     localTransformId; // offset 160
+    uint     flags;            // offset 164
+    uint     visibilityMask;   // offset 168
+    uint     _pad0;            // offset 172
+}; // 176 B (matches C++ Lynn::Core::Mesh)
 
 struct Light {
     vec4 colorIntensity; // rgb=color, a=intensity
@@ -153,8 +156,8 @@ layout(push_constant) uniform RtPushConstants {
     uint  lightCount;
     float exposure;
     uint  flags;
-    uint  _pad0;
-    uint  _pad1;
+    uint  skyTextureId;
+    uint  skyParamsPacked; // unpackHalf2x16 -> (rotationRad, intensity)
 } pc;
 
 // ---- PCG Hash RNG ----
@@ -168,7 +171,7 @@ float lynnRand01(inout uint state) {
     return float(lynnNextRand(state)) * (1.0 / 4294967296.0);
 }
 
-// ---- Safe vector math (prevents NaN/Inf rays from hanging hardware RT cores) ----
+// ---- Safe vector math ----
 vec3 lynnSafeNormalize(vec3 v, vec3 fallback) {
     float len2 = dot(v, v);
     if (!(len2 > 1e-12) || isinf(len2)) return fallback;
@@ -181,9 +184,9 @@ bool lynnIsValidRay(vec3 o, vec3 d) {
         && dot(d, d) > 1e-6;
 }
 
-// ---- Self-intersection-free ray origin offset (Ray Tracing Gems Ch. 6, Wächter & Binder) ----
+// ---- Self-intersection-free ray origin offset (Ray Tracing Gems Ch. 6) ----
 vec3 lynnOffsetRayOrigin(vec3 p, vec3 n) {
-    const float origin    = 1.0 / 32.0;
+    const float origin     = 1.0 / 32.0;
     const float floatScale = 1.0 / 65536.0;
     const float intScale   = 256.0;
 
@@ -199,10 +202,39 @@ vec3 lynnOffsetRayOrigin(vec3 p, vec3 n) {
         abs(p.z) < origin ? p.z + floatScale * n.z : p_i.z);
 }
 
-// ---- Bindless Texture Helpers ----
-vec4 lynnSampleTexture(uint texId, vec2 uv, vec4 fallbackColor) {
+// ---- Bindless Texture & HDR Equirectangular Sky Helpers ----
+vec4 lynnSampleTextureLod(uint texId, vec2 uv, float lod, vec4 fallbackColor) {
     if (texId == LYNN_INVALID_INDEX) return fallbackColor;
-    return textureLod(uTextures[nonuniformEXT(texId)], uv, 0.0);
+    return textureLod(uTextures[nonuniformEXT(texId)], uv, lod);
+}
+
+vec4 lynnSampleTexture(uint texId, vec2 uv, vec4 fallbackColor) {
+    return lynnSampleTextureLod(texId, uv, 0.0, fallbackColor);
+}
+
+// Reoriented Normal Mapping (RNM) in tangent space
+vec3 lynnBlendNormalsRNM(vec3 baseN, vec3 detailN) {
+    vec3 t = baseN + vec3(0.0, 0.0, 1.0);
+    vec3 u = detailN * vec3(-1.0, -1.0, 1.0);
+    vec3 r = t * (dot(t, u) / max(t.z, 1e-4)) - u;
+    return lynnSafeNormalize(vec3(r.xy, max(r.z, 0.05)), baseN);
+}
+
+vec3 lynnSampleSkyTexture(vec3 worldDir, float lod) {
+    vec3 d = lynnSafeNormalize(worldDir, vec3(0.0, 1.0, 0.0));
+    vec2 skyParams = unpackHalf2x16(pc.skyParamsPacked);
+    float rot = skyParams.x;
+    float intensity = max(skyParams.y, 0.01);
+
+    float theta = atan(d.z, d.x) + rot;
+    float u = fract(theta / LYNN_TWO_PI + 0.5);
+    float v = clamp(acos(clamp(d.y, -1.0, 1.0)) / LYNN_PI, 0.001, 0.999);
+    vec3 col = textureLod(uTextures[nonuniformEXT(pc.skyTextureId)], vec2(u, v), lod).rgb;
+    return max(col, vec3(0.0)) * intensity;
+}
+
+vec3 lynnSampleSkyTexture(vec3 worldDir) {
+    return lynnSampleSkyTexture(worldDir, 0.0);
 }
 
 // ---- Inline Shadow Ray Query (handles both opaque and alpha-tested meshes cleanly) ----
@@ -222,12 +254,13 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint meshId = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
-            Mesh m = uMeshes.meshes[meshId];
-            if ((m.flags & LYNN_MESH_CAST_SHADOWS) == 0u) {
+            uint mFlags = uMeshes.meshes[meshId].flags;
+            if ((mFlags & LYNN_MESH_CAST_SHADOWS) == 0u) {
                 continue;
             }
-            if ((m.flags & LYNN_MESH_ALPHA_TESTED) != 0u) {
-                GeometryInfo geo = uGeometries.infos[m.geometryInfoId];
+            if ((mFlags & LYNN_MESH_ALPHA_TESTED) != 0u) {
+                uint geoId = uMeshes.meshes[meshId].geometryInfoId;
+                GeometryInfo geo = uGeometries.infos[geoId];
                 VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
                 IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
                 uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
@@ -236,10 +269,13 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
                 uint i2 = iBuf.indices[prim * 3u + 2u];
                 vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                 vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y);
-                vec2 uv = vBuf.vertices[i0].texCoord * bary.x
-                        + vBuf.vertices[i1].texCoord * bary.y
-                        + vBuf.vertices[i2].texCoord * bary.z;
-                float alpha = m.material.albedo.a * lynnSampleTexture(m.material.textureIds.x, uv, vec4(1.0)).a;
+                vec2 uvScale = uMeshes.meshes[meshId].material.uvDetailParams.xy;
+                vec2 uv = (vBuf.vertices[i0].texCoord * bary.x
+                         + vBuf.vertices[i1].texCoord * bary.y
+                         + vBuf.vertices[i2].texCoord * bary.z) * uvScale;
+                uint albedoTex = uMeshes.meshes[meshId].material.texIds0.x;
+                float alpha = uMeshes.meshes[meshId].material.albedo.a
+                            * lynnSampleTextureLod(albedoTex, uv, 0.5, vec4(1.0)).a;
                 if (alpha < 0.5) {
                     continue;
                 }
@@ -251,30 +287,41 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
     return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
 }
 
-// ---- Hit Surface Extraction (for Closest-Hit shaders) ----
+// ---- Compact AAA Hit Surface Extraction (no embedded 176B Mesh -> zero Turing register spill!) ----
 struct HitSurface {
     vec3     worldPos;
     vec3     geomNormal;
     vec3     shadingNormal;
+    vec3     worldTangent;
+    vec3     worldBitangent;
     vec2     uv;
-    vec4     vertexColor;
     vec3     baseColor;
     float    alpha;
     float    roughness;
     float    metallic;
+    float    ao;
+    float    cavity;
     float    ior;
     float    reflectivity;
+    vec3     specularColor;
+    float    specularLevel;
+    float    anisotropy;
+    float    clearcoat;
+    float    clearcoatRoughness;
+    float    subsurface;
+    float    height;
     vec3     emission;
+    vec3     ambient;
     bool     frontFace;
-    Mesh     mesh;
 };
 
 #if defined(LYNN_STAGE_CLOSEST_HIT)
-HitSurface lynnFetchHitSurface(vec2 attribs) {
+HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     HitSurface s;
     uint meshId = uint(gl_InstanceCustomIndexEXT);
-    s.mesh = uMeshes.meshes[meshId];
-    GeometryInfo geo = uGeometries.infos[s.mesh.geometryInfoId];
+    Material mat = uMeshes.meshes[meshId].material;
+    uint geoId   = uMeshes.meshes[meshId].geometryInfoId;
+    GeometryInfo geo = uGeometries.infos[geoId];
 
     VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
     IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
@@ -295,9 +342,16 @@ HitSurface lynnFetchHitSurface(vec2 attribs) {
     vec3 localTan    = lynnSafeNormalize(v0.tangent.xyz * bary.x + v1.tangent.xyz * bary.y + v2.tangent.xyz * bary.z, vec3(1.0, 0.0, 0.0));
     float tanSign    = (v0.tangent.w < 0.0) ? -1.0 : 1.0;
 
-    s.uv             = v0.texCoord * bary.x + v1.texCoord * bary.y + v2.texCoord * bary.z;
-    s.vertexColor    = v0.color * bary.x + v1.color * bary.y + v2.color * bary.z;
+    vec2 rawUv       = v0.texCoord * bary.x + v1.texCoord * bary.y + v2.texCoord * bary.z;
+    s.uv             = rawUv * mat.uvDetailParams.xy;
+    vec4 vertexColor = v0.color * bary.x + v1.color * bary.y + v2.color * bary.z;
     s.worldPos       = vec3(gl_ObjectToWorldEXT * vec4(localPos, 1.0));
+    s.ambient        = mat.ambient.rgb;
+
+    // Distance & bounce-adaptive mip LOD: crisp mip 0 on close primary hits, L1-cache-hot mips on far/secondary hits!
+    float texLod = float(bounceDepth) * 1.65 + clamp(log2(max(gl_HitTEXT * 0.075, 1.0)), 0.0, 4.0);
+    bool fullDetail     = (bounceDepth == 0u);
+    bool secondaryMaps  = (bounceDepth <= 1u);
 
     // Geometric triangle normal in world space
     vec3 e1 = v1.position - v0.position;
@@ -308,10 +362,11 @@ HitSurface lynnFetchHitSurface(vec2 attribs) {
     vec3 Ngeo = lynnSafeNormalize(normalMat * localGeoN, vec3(0.0, 1.0, 0.0));
     vec3 N    = lynnSafeNormalize(normalMat * localNorm, Ngeo);
     vec3 T    = lynnSafeNormalize(mat3(gl_ObjectToWorldEXT) * localTan, vec3(1.0, 0.0, 0.0));
-    T = lynnSafeNormalize(T - N * dot(N, T), (abs(N.y) < 0.99) ? normalize(cross(vec3(0.0, 1.0, 0.0), N)) : normalize(cross(vec3(1.0, 0.0, 0.0), N)));
+    T = lynnSafeNormalize(T - N * dot(N, T),
+        (abs(N.y) < 0.99) ? normalize(cross(vec3(0.0, 1.0, 0.0), N)) : normalize(cross(vec3(1.0, 0.0, 0.0), N)));
     vec3 B    = cross(N, T) * tanSign;
 
-    // Track front/back face for optical refraction before flipping normals toward the incoming ray
+    // Track front/back face for optical refraction before flipping normals toward incoming ray
     s.frontFace = (dot(Ngeo, gl_WorldRayDirectionEXT) < 0.0);
     if (!s.frontFace) {
         Ngeo = -Ngeo;
@@ -319,50 +374,130 @@ HitSurface lynnFetchHitSurface(vec2 attribs) {
     }
     s.geomNormal = Ngeo;
 
-    // Optional tangent-space normal map (slot 1)
-    if (s.mesh.material.textureIds.y != LYNN_INVALID_INDEX) {
-        vec3 mapN = lynnSampleTexture(s.mesh.material.textureIds.y, s.uv, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
-        N = lynnSafeNormalize(T * mapN.x + B * mapN.y + N * mapN.z, s.geomNormal);
+    // Slot 1: Tangent-space Normal map + Slot 7: High-frequency Detail Normal (RNM blend on primary hits)
+    vec3 tsNormal = vec3(0.0, 0.0, 1.0);
+    bool perturbedNormal = false;
+    float normalStr = max(mat.uvDetailParams.w, 0.0);
+    if (secondaryMaps && mat.texIds0.y != LYNN_INVALID_INDEX && normalStr > 0.001) {
+        vec3 mapN = lynnSampleTextureLod(mat.texIds0.y, s.uv, texLod, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
+        tsNormal = lynnSafeNormalize(vec3(mapN.xy * normalStr, max(mapN.z, 0.05)), vec3(0.0, 0.0, 1.0));
+        perturbedNormal = true;
+    }
+
+    float detailRoughDelta = 0.0;
+    if (fullDetail && mat.texIds1.w != LYNN_INVALID_INDEX) {
+        vec2 detUv = s.uv * max(mat.uvDetailParams.z, 0.25);
+        vec4 detTex = lynnSampleTextureLod(mat.texIds1.w, detUv, texLod, vec4(0.5, 0.5, 0.0, 0.5));
+        float detMask = detTex.b;
+        if (detMask > 0.005) {
+            vec2 dxy = (detTex.rg * 2.0 - 1.0) * detMask;
+            float dz = sqrt(max(1.0 - dot(dxy, dxy), 0.02));
+            tsNormal = lynnBlendNormalsRNM(tsNormal, vec3(dxy, dz));
+            detailRoughDelta = (detTex.a - 0.5) * 0.45 * detMask;
+            perturbedNormal = true;
+        }
+    }
+
+    if (perturbedNormal) {
+        N = lynnSafeNormalize(T * tsNormal.x + B * tsNormal.y + N * tsNormal.z, s.geomNormal);
         if (dot(N, s.geomNormal) < 0.0) {
             N = lynnSafeNormalize(N - s.geomNormal * dot(N, s.geomNormal) + s.geomNormal * 0.05, s.geomNormal);
         }
     }
     s.shadingNormal = N;
 
-    // Base color & alpha (slot 0)
-    vec4 albedoTex = lynnSampleTexture(s.mesh.material.textureIds.x, s.uv, vec4(1.0));
-    vec4 combinedAlbedo = s.mesh.material.albedo * albedoTex * s.vertexColor;
+    // Re-orthogonalize tangent basis & apply Slot 4 (Anisotropy / Tangent Flow on primary hits)
+    vec3 wT = lynnSafeNormalize(T - N * dot(N, T),
+        (abs(N.y) < 0.99) ? normalize(cross(vec3(0.0, 1.0, 0.0), N)) : normalize(cross(vec3(1.0, 0.0, 0.0), N)));
+    vec3 wB = lynnSafeNormalize(cross(N, wT) * tanSign, cross(N, wT));
+
+    s.anisotropy = clamp(mat.coatAnisoSubsurf.z, -0.95, 0.95);
+    if (fullDetail && mat.texIds1.x != LYNN_INVALID_INDEX) {
+        vec4 anisoTex = lynnSampleTextureLod(mat.texIds1.x, s.uv, texLod, vec4(1.0, 0.5, 1.0, 1.0));
+        vec2 flow = anisoTex.rg * 2.0 - 1.0;
+        float fLen = length(flow);
+        if (fLen > 0.05) {
+            flow /= fLen;
+            vec3 rotT = lynnSafeNormalize(wT * flow.x + wB * flow.y, wT);
+            wT = rotT;
+            wB = lynnSafeNormalize(cross(N, wT), wB);
+        }
+        float baseAniso = (abs(s.anisotropy) > 0.01) ? s.anisotropy : 0.75;
+        s.anisotropy = clamp(baseAniso * anisoTex.b, -0.95, 0.95);
+    } else if (!fullDetail) {
+        s.anisotropy = 0.0;
+    }
+    s.worldTangent   = wT;
+    s.worldBitangent = wB;
+
+    // Slot 0: Base Color & Alpha
+    vec4 albedoTex = lynnSampleTextureLod(mat.texIds0.x, s.uv, texLod, vec4(1.0));
+    vec4 combinedAlbedo = mat.albedo * albedoTex * vertexColor;
     s.baseColor = combinedAlbedo.rgb;
     s.alpha     = combinedAlbedo.a;
 
-    // Roughness (slot 2; glTF packs roughness in G and metallic in B if shared)
+    // Slot 2: ORM (R=AO, G=Roughness, B=Metallic, A=Cavity)
+    float aoSample    = 1.0;
     float roughSample = 1.0;
     float metalSample = 1.0;
-    if (s.mesh.material.textureIds.z != LYNN_INVALID_INDEX) {
-        vec4 rmTex = lynnSampleTexture(s.mesh.material.textureIds.z, s.uv, vec4(1.0));
-        roughSample = rmTex.g;
-        if (s.mesh.material.textureIds.w == LYNN_INVALID_INDEX) {
-            metalSample = rmTex.b;
-        }
+    float cavSample   = 1.0;
+    if (mat.texIds0.z != LYNN_INVALID_INDEX) {
+        vec4 ormTex = lynnSampleTextureLod(mat.texIds0.z, s.uv, texLod, vec4(1.0));
+        aoSample    = ormTex.r;
+        roughSample = ormTex.g;
+        metalSample = ormTex.b;
+        cavSample   = ormTex.a;
     }
-    if (s.mesh.material.textureIds.w != LYNN_INVALID_INDEX) {
-        metalSample = lynnSampleTexture(s.mesh.material.textureIds.w, s.uv, vec4(1.0)).b;
+    s.ao        = mix(1.0, aoSample, clamp(mat.ambient.a, 0.0, 1.0));
+    s.cavity    = cavSample;
+    s.roughness = clamp(mat.pbrParams.x * roughSample + detailRoughDelta, 0.04, 1.0);
+    s.metallic  = clamp((mat.texIds0.z != LYNN_INVALID_INDEX && mat.pbrParams.y <= 0.001)
+                        ? metalSample
+                        : mat.pbrParams.y * metalSample, 0.0, 1.0);
+    s.ior          = max(1.0, mat.pbrParams.z);
+    s.reflectivity = clamp(mat.pbrParams.w, 0.0, 1.0);
+
+    // Slot 3: Specular Color Tint + Dielectric Level (primary hits)
+    s.specularColor = mat.specularColor.rgb;
+    s.specularLevel = clamp(mat.specularColor.a, 0.0, 2.0);
+    if (fullDetail && mat.texIds0.w != LYNN_INVALID_INDEX) {
+        vec4 specTex    = lynnSampleTextureLod(mat.texIds0.w, s.uv, texLod, vec4(1.0));
+        s.specularColor *= specTex.rgb;
+        s.specularLevel  = clamp(mat.specularColor.a * specTex.a * 2.0, 0.0, 2.0);
     }
-    s.roughness = clamp(s.mesh.material.roughness * roughSample, 0.04, 1.0);
-    s.metallic  = clamp(s.mesh.material.metallic  * metalSample, 0.0, 1.0);
 
-    vec2 rtParams  = unpackHalf2x16(s.mesh.material.rtParamsPacked);
-    s.ior          = max(1.0, rtParams.x);
-    s.reflectivity = clamp(rtParams.y, 0.0, 1.0);
+    // Slot 5: SurfaceParams (R=Height, G=Clearcoat Weight, B=Clearcoat Roughness, A=Subsurface)
+    s.height             = 0.5;
+    s.clearcoat          = clamp(mat.coatAnisoSubsurf.x, 0.0, 1.0);
+    s.clearcoatRoughness = clamp(mat.coatAnisoSubsurf.y, 0.04, 1.0);
+    s.subsurface         = clamp(mat.coatAnisoSubsurf.w, 0.0, 1.0);
+    if (secondaryMaps && mat.texIds1.y != LYNN_INVALID_INDEX) {
+        vec4 surfTex = lynnSampleTextureLod(mat.texIds1.y, s.uv, texLod, vec4(0.5, 1.0, 1.0, 1.0));
+        s.height             = surfTex.r;
+        s.clearcoat          = clamp((s.clearcoat > 0.001 ? s.clearcoat : 1.0) * surfTex.g, 0.0, 1.0);
+        s.clearcoatRoughness = clamp(max(s.clearcoatRoughness, 0.04) * max(surfTex.b, 0.15), 0.04, 1.0);
+        s.subsurface         = clamp((s.subsurface > 0.001 ? s.subsurface : 1.0) * surfTex.a, 0.0, 1.0);
+    }
 
-    vec3 emissiveTex = lynnSampleTexture(s.mesh.material.emissionTextureId, s.uv, vec4(1.0)).rgb;
-    s.emission = s.mesh.material.emission.rgb * emissiveTex;
+    // Slot 6: Emission (sRGB or FP16 HDR)
+    if (mat.texIds1.z != LYNN_INVALID_INDEX) {
+        vec3 emTex = lynnSampleTextureLod(mat.texIds1.z, s.uv, texLod, vec4(0.0)).rgb;
+        vec3 emTint = (max(mat.emission.r, max(mat.emission.g, mat.emission.b)) > 0.001)
+            ? mat.emission.rgb : vec3(1.0);
+        s.emission = emTint * max(mat.emission.a, 0.0) * emTex;
+    } else {
+        s.emission = mat.emission.rgb * max(mat.emission.a, 0.0);
+    }
 
     return s;
 }
+
+HitSurface lynnFetchHitSurface(vec2 attribs) {
+    return lynnFetchHitSurface(attribs, 0u);
+}
 #endif
 
-// ---- Physically-Based Cook-Torrance GGX Direct Lighting ----
+// ---- Physically-Based Isotropic + Anisotropic GGX + Clearcoat + Subsurface BRDF ----
 float lynnDistributionGGX(vec3 N, vec3 H, float roughness) {
     float a  = roughness * roughness;
     float a2 = a * a;
@@ -370,6 +505,24 @@ float lynnDistributionGGX(vec3 N, vec3 H, float roughness) {
     float NdotH2 = NdotH * NdotH;
     float denom  = (NdotH2 * (a2 - 1.0) + 1.0);
     return a2 / max(LYNN_PI * denom * denom, 1e-6);
+}
+
+float lynnDistributionGGXAniso(vec3 N, vec3 T, vec3 B, vec3 H, float ax, float ay) {
+    float TdotH = dot(T, H);
+    float BdotH = dot(B, H);
+    float NdotH = max(dot(N, H), 0.0);
+    float a2    = ax * ay;
+    vec3  v     = vec3(ay * TdotH, ax * BdotH, a2 * NdotH);
+    float v2    = dot(v, v);
+    float w2    = a2 / max(v2, 1e-7);
+    return a2 * w2 * w2 * (1.0 / LYNN_PI);
+}
+
+float lynnVisibilitySmithGGXAniso(float NdotV, float NdotL, float TdotV, float BdotV,
+                                  float TdotL, float BdotL, float ax, float ay) {
+    float lambdaV = NdotL * length(vec3(ax * TdotV, ay * BdotV, NdotV));
+    float lambdaL = NdotV * length(vec3(ax * TdotL, ay * BdotL, NdotL));
+    return 0.5 / max(lambdaV + lambdaL, 1e-5);
 }
 
 float lynnGeometrySchlickGGX(float NdotV, float roughness) {
@@ -387,12 +540,17 @@ vec3 lynnFresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
+// Lagarde physically-grounded specular occlusion from micro-AO & roughness
+float lynnSpecularOcclusion(float NdotV, float ao, float roughness) {
+    return clamp(pow(NdotV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
 vec3 lynnEvalBrdf(vec3 N, vec3 V, vec3 L, vec3 baseColor, float roughness, float metallic) {
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-4);
     if (NdotL <= 0.0) return vec3(0.0);
 
-    vec3 H  = normalize(V + L);
+    vec3 H  = lynnSafeNormalize(V + L, N);
     vec3 F0 = mix(vec3(0.04), baseColor, metallic);
 
     float D = lynnDistributionGGX(N, H, roughness);
@@ -406,21 +564,110 @@ vec3 lynnEvalBrdf(vec3 N, vec3 V, vec3 L, vec3 baseColor, float roughness, float
     return (diffuse + specular) * NdotL;
 }
 
-vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
-                            vec3 baseColor, float roughness, float metallic) {
+// Pre-packed compact BRDF evaluation (zero wasted registers live across rayQueryEXT!)
+vec3 lynnEvalBrdfCompact(vec3 N, vec3 T, vec3 V, vec3 L, float NdotV,
+                         vec3 baseColor, vec3 F0, float roughness, float metallic,
+                         float specOcc, float anisotropy, float clearcoat,
+                         float clearcoatRoughness, float subsurface) {
+    float NdotL = dot(N, L);
+    vec3 total = vec3(0.0);
+
+    if (NdotL > 0.0) {
+        vec3 H = lynnSafeNormalize(V + L, N);
+        float HdotV = max(dot(H, V), 0.0);
+        vec3 F = lynnFresnelSchlick(HdotV, F0);
+
+        vec3 baseSpec;
+        if (abs(anisotropy) > 0.015) {
+            vec3 B = cross(N, T);
+            float a = roughness * roughness;
+            float ax = max(a * (1.0 + anisotropy), 0.0025);
+            float ay = max(a * (1.0 - anisotropy), 0.0025);
+            float D = lynnDistributionGGXAniso(N, T, B, H, ax, ay);
+            float Vis = lynnVisibilitySmithGGXAniso(
+                NdotV, NdotL,
+                dot(T, V), dot(B, V),
+                dot(T, L), dot(B, L),
+                ax, ay);
+            baseSpec = D * Vis * F;
+        } else {
+            float D = lynnDistributionGGX(N, H, roughness);
+            float G = lynnGeometrySmith(N, V, L, roughness);
+            baseSpec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-5);
+        }
+
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        vec3 diffuse = kD * baseColor * (1.0 / LYNN_PI);
+        vec3 baseLobe = (diffuse + baseSpec * specOcc) * NdotL;
+
+        if (clearcoat > 0.005) {
+            float Dc = lynnDistributionGGX(N, H, clearcoatRoughness);
+            float Gc = lynnGeometrySmith(N, V, L, clearcoatRoughness);
+            float Fc = (0.04 + 0.96 * pow(clamp(1.0 - HdotV, 0.0, 1.0), 5.0)) * clearcoat;
+            float coatSpec = (Dc * Gc * Fc) / max(4.0 * NdotV * NdotL, 1e-5);
+            baseLobe = baseLobe * (1.0 - Fc) + vec3(coatSpec * NdotL);
+        }
+        total += baseLobe;
+    }
+
+    if (subsurface > 0.01) {
+        vec3 backH = lynnSafeNormalize(L + N * 0.35, L);
+        float backDot = pow(clamp(dot(V, -backH), 0.0, 1.0), 3.0);
+        float wrap = clamp((dot(-N, L) + 0.35) / 1.35, 0.0, 1.0);
+        total += baseColor * subsurface * (backDot * 0.65 + wrap * 0.22) * (1.0 - metallic);
+    }
+
+    return total;
+}
+
+vec3 lynnEvalBrdfPbr(HitSurface s, vec3 V, vec3 L) {
+    float NdotV = max(dot(s.shadingNormal, V), 1e-4);
+    vec3 dielectricF0 = min(0.08 * s.specularLevel * s.specularColor, vec3(1.0));
+    vec3 F0 = mix(dielectricF0, s.baseColor, s.metallic);
+    float specOcc = lynnSpecularOcclusion(NdotV, s.ao * s.cavity, s.roughness);
+    return lynnEvalBrdfCompact(s.shadingNormal, s.worldTangent, V, L, NdotV,
+                               s.baseColor, F0, s.roughness, s.metallic, specOcc,
+                               s.anisotropy, s.clearcoat, s.clearcoatRoughness, s.subsurface);
+}
+
+vec3 lynnEvalDirectLightingPbr(HitSurface s, vec3 V, uint bounceDepth) {
+    // Hoist all view-dependent PBR quantities OUTSIDE the light loop (massive register & transcendental savings!)
+    vec3  worldPos  = s.worldPos;
+    vec3  geomN     = s.geomNormal;
+    vec3  N         = s.shadingNormal;
+    vec3  T         = s.worldTangent;
+    vec3  baseColor = s.baseColor;
+    float roughness = s.roughness;
+    float metallic  = s.metallic;
+    float ao        = s.ao;
+    float NdotV     = max(dot(N, V), 1e-4);
+
+    bool  fullPbr      = (bounceDepth == 0u);
+    bool  traceShadows = (bounceDepth <= 1u);
+
+    vec3  dielectricF0 = min(0.08 * s.specularLevel * s.specularColor, vec3(1.0));
+    vec3  F0           = mix(dielectricF0, baseColor, metallic);
+    float specOcc      = fullPbr ? lynnSpecularOcclusion(NdotV, ao * s.cavity, roughness) : ao;
+    float anisotropy   = fullPbr ? s.anisotropy : 0.0;
+    float clearcoat    = fullPbr ? s.clearcoat : 0.0;
+    float coatRough    = s.clearcoatRoughness;
+    float subsurface   = fullPbr ? s.subsurface : 0.0;
+
     vec3 Lo = vec3(0.0);
-    vec3 shadowOrigin = lynnOffsetRayOrigin(worldPos, geomNormal);
+    vec3 shadowOrigin = lynnOffsetRayOrigin(worldPos, geomN);
 
     if (pc.lightCount == 0u) {
-        // Default studio directional key light + cool sky fill so scenes without explicit lights render cleanly
         vec3 sunDir = normalize(vec3(0.55, 0.85, 0.45));
-        float vis = lynnTraceShadowVisibility(shadowOrigin, sunDir, 10000.0);
-        Lo += lynnEvalBrdf(N, V, sunDir, baseColor, roughness, metallic) * vec3(2.4, 2.32, 2.15) * vis;
+        float vis = traceShadows ? lynnTraceShadowVisibility(shadowOrigin, sunDir, 10000.0) : 1.0;
+        vec3 brdf = fullPbr
+            ? lynnEvalBrdfCompact(N, T, V, sunDir, NdotV, baseColor, F0, roughness, metallic,
+                                  specOcc, anisotropy, clearcoat, coatRough, subsurface)
+            : lynnEvalBrdf(N, V, sunDir, baseColor, roughness, metallic);
+        Lo += brdf * vec3(2.4, 2.32, 2.15) * vis;
 
-        // Soft hemisphere ambient fill
         float hemi = 0.5 + 0.5 * N.y;
         vec3 ambient = mix(vec3(0.08, 0.09, 0.11), vec3(0.24, 0.30, 0.40), hemi);
-        Lo += baseColor * ambient * (1.0 - 0.5 * metallic);
+        Lo += baseColor * ambient * ao * (1.0 - 0.5 * metallic);
         return Lo;
     }
 
@@ -434,7 +681,6 @@ vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
         float attenuation = 1.0;
 
         if (light.type == 2u) {
-            // Directional light: shines along transform's -Z axis (so L points toward +Z)
             L = normalize(mat3(lt.model) * vec3(0.0, 0.0, 1.0));
         } else {
             vec3 lightPos = lt.model[3].xyz;
@@ -449,7 +695,78 @@ vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
             attenuation = (window * window) / max(dist * dist, 0.05);
 
             if (light.type == 1u) {
-                // Spot light cone
+                vec3 spotForward = normalize(mat3(lt.model) * vec3(0.0, 0.0, -1.0));
+                float cosAngle = dot(-L, spotForward);
+                float cone = smoothstep(light.params.z, light.params.y, cosAngle);
+                attenuation *= cone;
+                if (cone <= 0.0) continue;
+            }
+        }
+
+        if (dot(N, L) <= 0.0 && subsurface <= 0.01) continue;
+
+        float vis = 1.0;
+        if (traceShadows && (light.flags & 1u) != 0u && dot(geomN, L) > 0.0) {
+            vis = lynnTraceShadowVisibility(shadowOrigin, L, maxDist);
+        }
+        if (vis > 0.0) {
+            vec3 brdf = fullPbr
+                ? lynnEvalBrdfCompact(N, T, V, L, NdotV, baseColor, F0, roughness, metallic,
+                                      specOcc, anisotropy, clearcoat, coatRough, subsurface)
+                : lynnEvalBrdf(N, V, L, baseColor, roughness, metallic);
+            Lo += brdf * lightColor * attenuation * vis;
+        }
+    }
+
+    float hemi = 0.5 + 0.5 * N.y;
+    vec3 skyFill = mix(vec3(0.04, 0.045, 0.055), vec3(0.14, 0.18, 0.24), hemi);
+    Lo += baseColor * skyFill * ao * (1.0 - 0.5 * metallic);
+    return Lo;
+}
+
+vec3 lynnEvalDirectLightingPbr(HitSurface s, vec3 V) {
+    return lynnEvalDirectLightingPbr(s, V, 0u);
+}
+
+// Fast lean isotropic direct lighting helper (minimal register pressure for glass / emissive / legacy shaders)
+vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
+                            vec3 baseColor, float roughness, float metallic) {
+    vec3 Lo = vec3(0.0);
+    vec3 shadowOrigin = lynnOffsetRayOrigin(worldPos, geomNormal);
+
+    if (pc.lightCount == 0u) {
+        vec3 sunDir = normalize(vec3(0.55, 0.85, 0.45));
+        float vis = lynnTraceShadowVisibility(shadowOrigin, sunDir, 10000.0);
+        Lo += lynnEvalBrdf(N, V, sunDir, baseColor, roughness, metallic) * vec3(2.4, 2.32, 2.15) * vis;
+        float hemi = 0.5 + 0.5 * N.y;
+        Lo += baseColor * mix(vec3(0.08, 0.09, 0.11), vec3(0.24, 0.30, 0.40), hemi) * (1.0 - 0.5 * metallic);
+        return Lo;
+    }
+
+    for (uint i = 0u; i < pc.lightCount; ++i) {
+        Light light = uLights.lights[i];
+        Transform lt = uTransforms.transforms[light.transformId];
+        vec3 lightColor = light.colorIntensity.rgb * light.colorIntensity.a;
+
+        vec3 L = vec3(0.0, 1.0, 0.0);
+        float maxDist = 10000.0;
+        float attenuation = 1.0;
+
+        if (light.type == 2u) {
+            L = normalize(mat3(lt.model) * vec3(0.0, 0.0, 1.0));
+        } else {
+            vec3 lightPos = lt.model[3].xyz;
+            vec3 toLight = lightPos - worldPos;
+            float dist = length(toLight);
+            if (dist < 1e-4 || dist > light.params.x) continue;
+            L = toLight / dist;
+            maxDist = dist;
+
+            float ratio = dist / max(light.params.x, 1e-3);
+            float window = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);
+            attenuation = (window * window) / max(dist * dist, 0.05);
+
+            if (light.type == 1u) {
                 vec3 spotForward = normalize(mat3(lt.model) * vec3(0.0, 0.0, -1.0));
                 float cosAngle = dot(-L, spotForward);
                 float cone = smoothstep(light.params.z, light.params.y, cosAngle);
@@ -461,7 +778,7 @@ vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
         if (dot(N, L) <= 0.0) continue;
 
         float vis = 1.0;
-        if ((light.flags & 1u) != 0u) {
+        if ((light.flags & 1u) != 0u && dot(geomNormal, L) > 0.0) {
             vis = lynnTraceShadowVisibility(shadowOrigin, L, maxDist);
         }
         if (vis > 0.0) {
@@ -469,10 +786,8 @@ vec3 lynnEvalDirectLighting(vec3 worldPos, vec3 geomNormal, vec3 N, vec3 V,
         }
     }
 
-    // Subtle hemisphere sky fill
     float hemi = 0.5 + 0.5 * N.y;
-    vec3 skyFill = mix(vec3(0.04, 0.045, 0.055), vec3(0.14, 0.18, 0.24), hemi);
-    Lo += baseColor * skyFill * (1.0 - 0.5 * metallic);
+    Lo += baseColor * mix(vec3(0.04, 0.045, 0.055), vec3(0.14, 0.18, 0.24), hemi) * (1.0 - 0.5 * metallic);
     return Lo;
 }
 

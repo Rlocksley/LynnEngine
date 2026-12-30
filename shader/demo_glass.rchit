@@ -12,10 +12,11 @@ float dielectricFresnel(float cosTheta, float ior) {
 }
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
     vec3 I = lynnSafeNormalize(gl_WorldRayDirectionEXT, vec3(0.0, 0.0, -1.0));
     vec3 V = -I;
     vec3 N = s.shadingNormal; // already oriented opposing I (into incident medium)
+    vec3 Nopt = lynnSafeNormalize(mix(s.geomNormal, N, 0.08), s.geomNormal);
 
     float ior   = max(s.ior, 1.48);
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
@@ -43,12 +44,12 @@ void main() {
 
         if (payload.bounceDepth < pc.maxBounces) {
             float eta = 1.0 / ior;
-            vec3 T = refract(I, N, eta);
+            vec3 T = refract(I, Nopt, eta);
 
             if (F > 0.68 || dot(T, T) < 1e-4) {
                 // Grazing angle -> crisp external mirror reflection
                 payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
-                payload.nextDir     = R;
+                payload.nextDir     = reflect(I, Nopt);
                 payload.attenuation = vec3(clamp(F * 1.1, 0.25, 0.96)) * mix(vec3(1.0), s.baseColor, 0.25);
             } else {
                 // Transmit into crystal interior via Snell's law
@@ -66,12 +67,12 @@ void main() {
 
         if (payload.bounceDepth < pc.maxBounces) {
             float eta = ior; // n1 / n2 = ior / 1.0
-            vec3 T = refract(I, N, eta);
+            vec3 T = refract(I, Nopt, eta);
 
             if (dot(T, T) < 1e-4) {
                 // Total Internal Reflection (TIR): diamond-like internal bounce!
                 payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
-                payload.nextDir     = reflect(I, N);
+                payload.nextDir     = reflect(I, Nopt);
                 payload.attenuation = absorb * 0.95;
             } else {
                 // Refracted exit into the world + subtle prismatic dispersion tint near critical angle

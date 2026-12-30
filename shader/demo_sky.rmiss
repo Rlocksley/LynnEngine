@@ -27,6 +27,12 @@ vec3 evalNebula(vec3 d, float time) {
 
 void main() {
     vec3 dir = lynnSafeNormalize(gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
+    if (pc.skyTextureId != LYNN_INVALID_INDEX) {
+        payload.radiance = lynnSampleSkyTexture(dir, float(payload.bounceDepth) * 1.25);
+        payload.hitT     = -1.0;
+        payload.flags    = 0u;
+        return;
+    }
     float t  = uCamera.time;
 
     // Deep high-contrast cosmic obsidian-indigo twilight gradient

@@ -1,10 +1,12 @@
 // LynnEngine Automated AAA Verification & Soak Suite
 // Verifies:
 //   1. Zero Vulkan Validation + Synchronization Validation errors/warnings
-//   2. Zero VMA memory leaks across 20 Assimp loadModel/spawn/destroy/unloadModel cycles
+//   2. Zero VMA memory leaks across 15 Assimp loadModel/spawn/destroy/unloadModel cycles
 //   3. Dynamic MeshPipe register/unregister SBT stability across 8 cycles
 //   4. 10,000-cube instancing stress test sharing 1 compacted BLAS
+//   5. Dynamic ProcTex 8-slot PBR material + FP16 HDR Sky register/unregister leak test (6 cycles)
 #include <app/App.hpp>
+#include <proctex/ProcTex.hpp>
 
 using namespace Lynn;
 
@@ -14,8 +16,10 @@ namespace {
         Core::VramStats vramAfterModelSoak{};
         Core::VramStats vramAfterPipeSoak{};
         Core::VramStats vramAfterInstanceStress{};
+        Core::VramStats vramAfterProcTexSoak{};
         uint32_t modelCyclesCompleted{0u};
         uint32_t pipeCyclesCompleted{0u};
+        uint32_t procTexCyclesCompleted{0u};
         bool     instancingCompleted{false};
         bool     finished{false};
     };
@@ -39,6 +43,10 @@ struct SoakDriver {
         InstanceRender,
         InstanceDestroy,
         InstanceFlush,
+        ProcTexRegister,
+        ProcTexRender,
+        ProcTexUnregister,
+        ProcTexFlush,
         Done
     };
 
@@ -47,6 +55,8 @@ struct SoakDriver {
         uint32_t phaseTicks{0u};
         uint32_t cycle{0u};
         std::vector<flecs::entity> spawned;
+        ProcTex::RegisteredMaterialSet activeMatSet{};
+        flecs::entity activeSky{};
     };
 
     explicit SoakDriver(flecs::world& world) {
@@ -268,9 +278,83 @@ struct SoakDriver {
                             std::cout << "[Soak] Post-10K-Instancing VRAM: allocs="
                                       << gReport.vramAfterInstanceStress.allocationCount
                                       << " bytes=" << gReport.vramAfterInstanceStress.allocationBytes << std::endl;
-                            st.phase = Phase::Done;
-                            gReport.finished = true;
-                            Core::isRunning.store(false, std::memory_order_release);
+                            st.cycle = 0u;
+                            st.phase = Phase::ProcTexRegister;
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::ProcTexRegister: {
+                        const uint32_t cyc = st.cycle;
+                        DeferWorldAction(w, [&st, cyc](flecs::world& ww) {
+                            namespace PT = ProcTex;
+                            const uint32_t sz = 128u;
+                            PT::MaterialMaps maps = (cyc % 3u == 0u)
+                                ? PT::Craft::turnedGold(sz, 3407u + cyc)
+                                : ((cyc % 3u == 1u)
+                                    ? PT::Stylized::astralObsidianHex(sz, 5101u + cyc)
+                                    : PT::Terrain::wetMudPuddles(sz, 331u + cyc));
+                            st.activeMatSet = PT::registerMaterialSet(ww, "SoakPT::Mat_" + std::to_string(cyc), maps);
+
+                            PT::MaterialMaps skyMaps = PT::Sky::goldenHour(128u, 64u, 8101u + cyc);
+                            st.activeSky = PT::registerSkyTexture(ww, "SoakPT::Sky_" + std::to_string(cyc), skyMaps);
+                            Assets::setSkyTexture(ww, st.activeSky, 0.0f, 1.0f);
+
+                            auto e = ww.entity(("ProcTexSphere_" + std::to_string(cyc)).c_str())
+                                .add<Component::TransformGpu>()
+                                .set<Component::Transform>({.position = {0.0f, 2.5f, 0.0f}});
+                            e.child()
+                                .set<Component::Mesh>({.mesh = ww.lookup("Mesh::Sphere"), .pipeline = ww.lookup("MeshPipe::Basic")})
+                                .set<Component::Material>(st.activeMatSet.toComponentMaterial());
+                            st.spawned.push_back(e);
+                        });
+                        st.phase = Phase::ProcTexRender;
+                        st.phaseTicks = 0u;
+                        break;
+                    }
+
+                    case Phase::ProcTexRender:
+                        if (st.phaseTicks >= 8u) {
+                            st.phase = Phase::ProcTexUnregister;
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::ProcTexUnregister:
+                        DeferWorldAction(w, [&st](flecs::world& ww) {
+                            for (auto e : st.spawned) {
+                                if (e.is_valid()) e.destruct();
+                            }
+                            st.spawned.clear();
+                            Assets::clearSkyTexture(ww);
+                            if (st.activeSky.is_valid()) {
+                                GetChannel(ww).send(EcsRequest::UnregisterTexture{st.activeSky.id()});
+                                st.activeSky.destruct();
+                                st.activeSky = {};
+                            }
+                            ProcTex::unregisterMaterialSet(ww, st.activeMatSet);
+                        });
+                        ++st.cycle;
+                        gReport.procTexCyclesCompleted = st.cycle;
+                        st.phase = Phase::ProcTexFlush;
+                        st.phaseTicks = 0u;
+                        break;
+
+                    case Phase::ProcTexFlush:
+                        if (st.phaseTicks >= 10u) {
+                            if (st.cycle < 6u) {
+                                st.phase = Phase::ProcTexRegister;
+                            } else {
+                                if (st.phaseTicks < 25u) break;
+                                gReport.vramAfterProcTexSoak = Core::getVramStats();
+                                std::cout << "[Soak] Post-ProcTexSoak (" << st.cycle << " cycles) VRAM: allocs="
+                                          << gReport.vramAfterProcTexSoak.allocationCount
+                                          << " bytes=" << gReport.vramAfterProcTexSoak.allocationBytes << std::endl;
+                                st.phase = Phase::Done;
+                                gReport.finished = true;
+                                Core::isRunning.store(false, std::memory_order_release);
+                            }
+                            st.phaseTicks = 0u;
                         }
                         break;
 
@@ -325,27 +409,33 @@ int main(int argc, char** argv) {
                                   - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
     const int64_t allocDeltaInst  = static_cast<int64_t>(gReport.vramAfterInstanceStress.allocationCount)
                                   - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
+    const int64_t allocDeltaProcTex = static_cast<int64_t>(gReport.vramAfterProcTexSoak.allocationCount)
+                                    - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
 
     std::cout << "=== Verification Summary ===" << std::endl;
     std::cout << "  Completed all soak phases : " << (gReport.finished ? "YES" : "NO") << std::endl;
     std::cout << "  Model load/unload cycles  : " << gReport.modelCyclesCompleted << std::endl;
     std::cout << "  Dynamic MeshPipe cycles   : " << gReport.pipeCyclesCompleted << std::endl;
     std::cout << "  10K-cube instancing test  : " << (gReport.instancingCompleted ? "PASS" : "FAIL") << std::endl;
+    std::cout << "  ProcTex 8-slot+Sky cycles : " << gReport.procTexCyclesCompleted << std::endl;
     std::cout << "  Vulkan validation errors  : " << valErrors << std::endl;
     std::cout << "  Vulkan validation warnings: " << valWarnings << std::endl;
     std::cout << "  VMA alloc delta (models)  : " << allocDeltaModel << std::endl;
     std::cout << "  VMA alloc delta (pipes)   : " << allocDeltaPipe << std::endl;
     std::cout << "  VMA alloc delta (10K inst): " << allocDeltaInst << std::endl;
+    std::cout << "  VMA alloc delta (ProcTex) : " << allocDeltaProcTex << std::endl;
 
     const bool pass = gReport.finished
                    && gReport.modelCyclesCompleted >= 15u
                    && gReport.pipeCyclesCompleted >= 8u
                    && gReport.instancingCompleted
+                   && gReport.procTexCyclesCompleted >= 6u
                    && valErrors == 0u
                    && valWarnings == 0u
-                   && std::abs(allocDeltaModel) <= 2
-                   && std::abs(allocDeltaPipe)  <= 2
-                   && std::abs(allocDeltaInst)  <= 2;
+                   && std::abs(allocDeltaModel)   <= 2
+                   && std::abs(allocDeltaPipe)    <= 2
+                   && std::abs(allocDeltaInst)    <= 2
+                   && std::abs(allocDeltaProcTex) <= 2;
 
     std::cout << (pass ? ">>> ALL VERIFICATION GATES PASSED <<<" : ">>> VERIFICATION FAILED <<<") << std::endl;
     return pass ? 0 : 1;

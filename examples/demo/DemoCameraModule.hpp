@@ -54,6 +54,7 @@ namespace LynnDemo {
                       << "  [R]         Rewind Clip to Act 1 & Play\n"
                       << "  [L]         Toggle Seamless Loop (currently " << (opts.loopClip ? "ON" : "OFF") << ")\n"
                       << "  [1] - [6]   Jump Directly to Act 1..6\n"
+                      << "  [T]         Toggle Analytical vs ProcTex FP16 HDR Sky Dome\n"
                       << "  [ESC]       Exit\n"
                       << "======================================================================\n";
             if (opts.autoplay) {
@@ -76,6 +77,20 @@ namespace LynnDemo {
                     if (input.wasKeyPressedThisFrame(Lynn::KeyCode::keyEsc)) {
                         Lynn::Core::isRunning.store(false, std::memory_order_release);
                         return;
+                    }
+
+                    // T -> toggle between Analytical Eclipse Sky and ProcTex FP16 HDR Sky Dome
+                    if (input.wasKeyPressedThisFrame(Lynn::KeyCode::keyT)) {
+                        if (auto* sky = it.world().try_get_mut<DemoSkyToggle>(); sky && sky->hdrSkyEntity.is_valid()) {
+                            sky->usingTexture = !sky->usingTexture;
+                            if (sky->usingTexture) {
+                                Lynn::Assets::setSkyTexture(it.world(), sky->hdrSkyEntity, 0.0f, 1.0f);
+                                std::cout << "[DemoCamera] Sky: ProcTex FP16 HDR Astral Eclipse Panorama\n";
+                            } else {
+                                Lynn::Assets::clearSkyTexture(it.world());
+                                std::cout << "[DemoCamera] Sky: Analytical Animated Astral Eclipse\n";
+                            }
+                        }
                     }
 
                     // L -> toggle seamless clip looping

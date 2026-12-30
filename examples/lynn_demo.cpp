@@ -25,6 +25,10 @@ int main(int argc, char** argv) {
             opts.loopClip = false;
         } else if (arg == "--no-bloom") {
             opts.bloomEnabled = false;
+        } else if (arg == "--sky-tex") {
+            opts.useSkyTexture = true;
+        } else if (arg == "--hi-res") {
+            opts.texSize = 1024u;
         } else if (arg == "--1080p") {
             width = 1920u;
             height = 1080u;

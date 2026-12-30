@@ -4,7 +4,13 @@
 layout(location = 0) rayPayloadInEXT RayPayload payload;
 
 void main() {
-    vec3 dir = normalize(gl_WorldRayDirectionEXT);
+    vec3 dir = lynnSafeNormalize(gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
+    if (pc.skyTextureId != LYNN_INVALID_INDEX) {
+        payload.radiance = lynnSampleSkyTexture(dir, float(payload.bounceDepth) * 1.25);
+        payload.hitT     = -1.0;
+        payload.flags    = 0u;
+        return;
+    }
     float t = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
 
     // Physical-inspired studio sky gradient

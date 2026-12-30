@@ -10,14 +10,44 @@ namespace Lynn::Core {
         uint32_t height{0u};
         std::shared_ptr<uint8_t[]> pixels{nullptr};
         VkFormat vkFormat{VK_FORMAT_R8G8B8A8_SRGB};
+        VkSamplerAddressMode addressModeU{VK_SAMPLER_ADDRESS_MODE_REPEAT};
+        VkSamplerAddressMode addressModeV{VK_SAMPLER_ADDRESS_MODE_REPEAT};
+        bool generateMipmaps{true};
 
         TextureCpu() = default;
         TextureCpu(uint32_t w, uint32_t h, std::shared_ptr<uint8_t[]> px,
-                   VkFormat fmt = VK_FORMAT_R8G8B8A8_SRGB);
+                   VkFormat fmt = VK_FORMAT_R8G8B8A8_SRGB,
+                   VkSamplerAddressMode addrU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                   VkSamplerAddressMode addrV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                   bool genMips = true);
         explicit TextureCpu(const std::string& filePath,
                             VkFormat fmt = VK_FORMAT_R8G8B8A8_SRGB);
+
         static TextureCpu fromMemory(const uint8_t* data, size_t sizeBytes,
                                      VkFormat fmt = VK_FORMAT_R8G8B8A8_SRGB);
+
+        // Packs linear float RGBA pixels into IEEE-754 half-floats (VK_FORMAT_R16G16B16A16_SFLOAT, 8 bytes/px).
+        static TextureCpu fromFloatRgba(uint32_t w, uint32_t h,
+                                        const glm::vec4* linearPixels,
+                                        VkSamplerAddressMode addrU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                                        VkSamplerAddressMode addrV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                                        bool genMips = true);
+
+        static uint32_t bytesPerPixel(VkFormat fmt) {
+            switch (fmt) {
+                case VK_FORMAT_R16G16B16A16_SFLOAT:
+                case VK_FORMAT_R16G16B16A16_UNORM:
+                    return 8u;
+                case VK_FORMAT_R32G32B32A32_SFLOAT:
+                    return 16u;
+                default:
+                    return 4u;
+            }
+        }
+
+        size_t byteSize() const {
+            return static_cast<size_t>(width) * height * bytesPerPixel(vkFormat);
+        }
     };
 
     struct TextureParameters {

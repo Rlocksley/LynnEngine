@@ -23,20 +23,41 @@ namespace Lynn {
         struct DestroyMeshTransform { flecs::entity_t entity; };
 
         struct MaterialData {
-            flecs::entity_t textures[5]{};
+            flecs::entity_t textures[Component::Material::MAX_TEXTURES]{};
             glm::vec4 albedo{1.0f, 1.0f, 1.0f, 1.0f};
             glm::vec4 ambient{0.0f, 0.0f, 0.0f, 1.0f};
             glm::vec4 emission{0.0f, 0.0f, 0.0f, 1.0f};
+            glm::vec4 specularColor{1.0f, 1.0f, 1.0f, 0.5f};
             float roughness{0.5f};
             float metallic{0.0f};
             float ior{1.5f};
             float reflectivity{0.0f};
+            float clearcoat{0.0f};
+            float clearcoatRoughness{0.1f};
+            float anisotropy{0.0f};
+            float subsurface{0.0f};
+            glm::vec2 uvScale{1.0f, 1.0f};
+            float detailUvScale{4.0f};
+            float normalStrength{1.0f};
 
             MaterialData() = default;
             explicit MaterialData(const Component::Material& m)
-                : albedo(m.albedo), ambient(m.ambient), emission(m.emission),
-                  roughness(m.roughness), metallic(m.metallic), ior(m.ior), reflectivity(m.reflectivity) {
-                for (uint32_t i = 0; i < 5u; ++i) {
+                : albedo(m.albedo),
+                  ambient(m.ambient),
+                  emission(m.emission),
+                  specularColor(m.specularColor),
+                  roughness(m.roughness),
+                  metallic(m.metallic),
+                  ior(m.ior),
+                  reflectivity(m.reflectivity),
+                  clearcoat(m.clearcoat),
+                  clearcoatRoughness(m.clearcoatRoughness),
+                  anisotropy(m.anisotropy),
+                  subsurface(m.subsurface),
+                  uvScale(m.uvScale),
+                  detailUvScale(m.detailUvScale),
+                  normalStrength(m.normalStrength) {
+                for (uint32_t i = 0; i < Component::Material::MAX_TEXTURES; ++i) {
                     textures[i] = m.textures[i].id();
                 }
             }
@@ -79,6 +100,7 @@ namespace Lynn {
 
         struct SetRayGenShader        { std::string shaderPath; };
         struct SetMissShader          { uint32_t rayType{0u}; std::string shaderPath; };
+        struct SetSkyTexture          { flecs::entity_t entity{0u}; float rotationRad{0.0f}; float intensity{1.0f}; };
         struct UpdateRayTracingConfig { RayTracingConfig config{}; };
 
         struct LoadingBarrier { uint64_t token{0u}; };
@@ -92,7 +114,7 @@ namespace Lynn {
             RegisterMeshGeometry, UnregisterMeshGeometry,
             RegisterTexture, UnregisterTexture,
             RegisterMeshPipe, UnregisterMeshPipe,
-            SetRayGenShader, SetMissShader,
+            SetRayGenShader, SetMissShader, SetSkyTexture,
             UpdateRayTracingConfig,
             LoadingBarrier>;
 

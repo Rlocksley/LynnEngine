@@ -6,10 +6,18 @@ namespace LynnDemo {
 
     // CLI / startup options passed into the ECS world as a singleton before modules import.
     struct DemoOptions {
-        bool  autoplay{false};
-        bool  loopClip{true};
-        float startTime{0.0f};
-        bool  bloomEnabled{true};
+        bool     autoplay{false};
+        bool     loopClip{true};
+        float    startTime{0.0f};
+        bool     bloomEnabled{true};
+        bool     useSkyTexture{false};
+        uint32_t texSize{512u};
+    };
+
+    // Holds the optional FP16 HDR Sky Dome entity so 'T' can toggle live between analytical & textured sky.
+    struct DemoSkyToggle {
+        flecs::entity hdrSkyEntity{};
+        bool          usingTexture{false};
     };
 
     enum class CameraMode : uint8_t {

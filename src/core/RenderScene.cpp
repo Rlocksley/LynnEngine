@@ -88,8 +88,11 @@ namespace Lynn::Core {
                     const uint32_t pipeId = p.rtPipeline.getMeshPipeId(r.pipe);
                     const uint32_t geoId  = p.geometries.getGeometryInfoId(r.mesh);
 
-                    uint32_t texIds[5]{INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX};
-                    for (uint32_t i = 0; i < 5u; ++i) {
+                    uint32_t texIds[8]{
+                        INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX,
+                        INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX
+                    };
+                    for (uint32_t i = 0; i < Component::Material::MAX_TEXTURES; ++i) {
                         if (r.material.textures[i] != 0u) {
                             texIds[i] = p.textures.getTextureId(r.material.textures[i]);
                         }
@@ -100,10 +103,10 @@ namespace Lynn::Core {
                         r.material.albedo,
                         r.material.ambient,
                         r.material.emission,
-                        r.material.roughness,
-                        r.material.metallic,
-                        r.material.ior,
-                        r.material.reflectivity);
+                        r.material.specularColor,
+                        glm::vec4(r.material.roughness, r.material.metallic, r.material.ior, r.material.reflectivity),
+                        glm::vec4(r.material.clearcoat, r.material.clearcoatRoughness, r.material.anisotropy, r.material.subsurface),
+                        glm::vec4(r.material.uvScale.x, r.material.uvScale.y, r.material.detailUvScale, r.material.normalStrength));
 
                     p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, r.flags, r.visibilityMask);
                 },
@@ -156,6 +159,10 @@ namespace Lynn::Core {
                 },
                 [&](const EcsRequest::SetMissShader& r) {
                     p.rtPipeline.setMissShader(r.rayType, r.shaderPath);
+                },
+                [&](const EcsRequest::SetSkyTexture& r) {
+                    const uint32_t skyId = (r.entity != 0u) ? p.textures.getTextureId(r.entity) : INVALID_INDEX;
+                    p.rtPipeline.setSkyTexture(skyId, r.rotationRad, r.intensity);
                 },
                 [&](const EcsRequest::UpdateRayTracingConfig& r) {
                     p.rtPipeline.setRayTracingConfig(r.config);

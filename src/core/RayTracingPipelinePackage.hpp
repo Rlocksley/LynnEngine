@@ -35,8 +35,8 @@ namespace Lynn::Core {
         uint32_t lightCount{0u};
         float    exposure{1.0f};
         uint32_t flags{0u};
-        uint32_t _pad0{0u};
-        uint32_t _pad1{0u};
+        uint32_t skyTextureId{INVALID_INDEX};
+        uint32_t skyParamsPacked{0u}; // packHalf2x16(vec2(rotationRad, intensity))
     };
     static_assert(sizeof(RtPushConstants) == 32);
 
@@ -81,6 +81,7 @@ namespace Lynn::Core {
 
         void setRayGenShader(const std::string& path);
         void setMissShader(uint32_t rayType, const std::string& path);
+        void setSkyTexture(uint32_t skyTextureId, float rotationRad = 0.0f, float intensity = 1.0f);
         void setRayTracingConfig(const RayTracingConfig& config);
 
         // Rebuilds unified RT pipeline + SBT staging buffer if dirty (batched once per frame!).
@@ -163,6 +164,9 @@ namespace Lynn::Core {
 
         bool pipelineDirty_{true};
         uint32_t traceFrameCounter_{0u};
+        uint32_t skyTextureId_{INVALID_INDEX};
+        float    skyRotationRad_{0.0f};
+        float    skyIntensity_{1.0f};
     };
 
 } // namespace Lynn::Core

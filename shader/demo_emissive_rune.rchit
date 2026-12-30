@@ -6,7 +6,7 @@ layout(location = 0) rayPayloadInEXT RayPayload payload;
 hitAttributeEXT vec2 attribs;
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
     vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
     vec3 N = s.shadingNormal;
     float NdotV = clamp(dot(N, V), 0.0, 1.0);

@@ -2,72 +2,13 @@
 
 #include "DemoComponents.hpp"
 #include <shape/ProceduralShapes.hpp>
+#include <proctex/ProcTex.hpp>
 #include <cmath>
 #include <string>
 
 namespace LynnDemo {
 
     namespace Detail {
-        // Generates a crisp 512x512 RGBA8 sacred-geometry mandala alpha-cutout texture.
-        // Transparent cutouts (alpha = 0) let both primary/reflection rays AND inline shadow rayQueryEXT
-        // slice straight through to paint geometric shadow lace across the obsidian floor!
-        inline Lynn::Core::TextureCpu makeSacredMandalaTexture() {
-            constexpr uint32_t W = 512u, H = 512u;
-            std::shared_ptr<uint8_t[]> px(new uint8_t[W * H * 4u]);
-            constexpr float PI = 3.14159265359f;
-
-            for (uint32_t y = 0u; y < H; ++y) {
-                for (uint32_t x = 0u; x < W; ++x) {
-                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(W);
-                    const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(H);
-                    const float cx = u * 2.0f - 1.0f;
-                    const float cy = v * 2.0f - 1.0f;
-                    const float r  = std::sqrt(cx * cx + cy * cy);
-                    const float a  = std::atan2(cy, cx);
-
-                    // Outer architectural frame border
-                    const bool frame = (std::abs(cx) > 0.87f) || (std::abs(cy) > 0.87f);
-                    // Concentric sacred rings
-                    const bool ring1 = std::abs(r - 0.78f) < 0.045f;
-                    const bool ring2 = std::abs(r - 0.50f) < 0.036f;
-                    const bool ring3 = std::abs(r - 0.22f) < 0.032f;
-
-                    // 12-fold rose petals & radial spokes
-                    const float petalWave = 0.50f + 0.24f * std::cos(a * 6.0f);
-                    const bool  petals    = (std::abs(r - petalWave) < 0.034f) && (r < 0.82f);
-                    const float spokeAng  = std::abs(std::sin(a * 6.0f));
-                    const bool  spokes    = (spokeAng < 0.065f) && (r > 0.20f) && (r < 0.84f);
-
-                    // Inner rotated star diamond
-                    const float d1 = std::abs(cx) + std::abs(cy);
-                    const float rx = (cx + cy) * 0.70710678f;
-                    const float ry = (cx - cy) * 0.70710678f;
-                    const float d2 = std::abs(rx) + std::abs(ry);
-                    const bool  star = (std::abs(d1 - 0.72f) < 0.035f) || (std::abs(d2 - 0.72f) < 0.035f);
-
-                    // Outer corner diamond accents
-                    const bool cornerDiag = (std::abs(std::abs(cx) + std::abs(cy) - 1.52f) < 0.04f);
-
-                    const bool solid = frame || ring1 || ring2 || ring3 || petals || spokes || star || cornerDiag;
-                    const size_t idx = (y * W + x) * 4u;
-                    if (solid) {
-                        // Subtle antique gold/bronze variation across filigree ribs
-                        const float sheen = 0.88f + 0.12f * std::sin(a * 12.0f + r * PI * 4.0f);
-                        px[idx + 0u] = static_cast<uint8_t>(std::clamp(228.0f * sheen, 0.0f, 255.0f));
-                        px[idx + 1u] = static_cast<uint8_t>(std::clamp(182.0f * sheen, 0.0f, 255.0f));
-                        px[idx + 2u] = static_cast<uint8_t>(std::clamp(108.0f * sheen, 0.0f, 255.0f));
-                        px[idx + 3u] = 255u;
-                    } else {
-                        px[idx + 0u] = 0u;
-                        px[idx + 1u] = 0u;
-                        px[idx + 2u] = 0u;
-                        px[idx + 3u] = 0u;
-                    }
-                }
-            }
-            return Lynn::Core::TextureCpu(W, H, std::move(px), VK_FORMAT_R8G8B8A8_SRGB);
-        }
-
         inline flecs::entity registerProcMesh(
             flecs::world& world,
             const std::string& name,
@@ -78,15 +19,20 @@ namespace LynnDemo {
     } // namespace Detail
 
     // Builds the entire "Astral Tesseract" geometric-fantasy ray-traced world using
-    // pure procedural geometry (src/shape/ProceduralShapes) and Flecs ECS entities.
+    // pure procedural geometry (src/shape/ProceduralShapes), 8-slot AAA procedural PBR
+    // materials (src/proctex/), and pure Flecs ECS entities.
     struct DemoWorldModule {
         explicit DemoWorldModule(flecs::world& world) {
             using namespace Lynn;
             namespace Proc = Lynn::Shape::Procedural;
+            namespace PT   = Lynn::ProcTex;
             constexpr float PI = 3.14159265359f;
 
+            const DemoOptions opts = world.has<DemoOptions>() ? world.get<DemoOptions>() : DemoOptions{};
+            const uint32_t texSz   = std::clamp(opts.texSize, 256u, 2048u);
+
             // -----------------------------------------------------------------
-            // 1. Register Procedural Assets & Custom Ray-Tracing MeshPipes
+            // 1. Register Custom Ray-Tracing MeshPipes & Batch-Synthesize AAA ProcTex Suites
             // -----------------------------------------------------------------
             auto pObsidian   = Assets::registerMeshPipe(world, "MeshPipe::ObsidianFloor", {
                 .closestHitShader = "shader/demo_obsidian_floor.rchit.spv"
@@ -111,8 +57,27 @@ namespace LynnDemo {
                 .twoSided         = true
             });
 
-            auto texMandala = Assets::registerTexture(
-                world, "Texture::SacredMandala", Detail::makeSacredMandalaTexture());
+            // Parallel synthesis + parameter-hashed disk caching for all Astral AAA 8-slot materials!
+            const uint32_t filSz = std::max(texSz, 512u);
+            const uint32_t crySz = std::min(texSz, 512u);
+            const auto astralSets = PT::registerMaterialBatch(world, {
+                {"Astral::ObsidianHex",     PT::makeCacheKey("astral_obsidian_hex",     texSz, texSz, 5101u), [texSz]() { return PT::Stylized::astralObsidianHex(texSz, 5101u); }},
+                {"Astral::TurnedGold",      PT::makeCacheKey("astral_turned_gold",      texSz, texSz, 5209u), [texSz]() { return PT::Stylized::astralTurnedGold(texSz, 5209u); }},
+                {"Astral::DamascusTi",      PT::makeCacheKey("astral_damascus_ti",      texSz, texSz, 5303u), [texSz]() { return PT::Stylized::astralDamascusTitanium(texSz, 5303u); }},
+                {"Astral::CopperPatina",    PT::makeCacheKey("astral_copper_patina",    texSz, texSz, 3449u), [texSz]() { return PT::Craft::agedCopperPatina(texSz, 3449u); }},
+                {"Astral::DichroicMetal",   PT::makeCacheKey("astral_dichroic",         texSz, texSz, 4309u, 520.0f), [texSz]() { return PT::Geometry::generateThinFilmMetal(texSz, 520.0f, 4309u); }},
+                {"Astral::MandalaFiligree", PT::makeCacheKey("astral_mandala_filigree", filSz, filSz, 5407u), [filSz]() { return PT::Stylized::astralMandalaFiligree(filSz, 5407u); }},
+                {"Astral::CrystalDetail",   PT::makeCacheKey("astral_crystal_detail",   crySz, crySz, 491u),  [crySz]() { return PT::Geology::generateCrystalSurface(crySz, {0.65f, 0.92f, 1.0f}, 491u); }},
+                {"Astral::SkyEclipseHdr",   PT::makeCacheKey("astral_sky_eclipse",      2048u, 1024u, 9137u), []()      { return PT::Sky::astralEclipseHdr(2048u, 1024u, 9137u); }}
+            }, PT::CacheConfig::Default());
+
+            // Wire optional FP16 HDR Sky Dome toggle ('T' key or --sky-tex)
+            const flecs::entity hdrSkyTex = astralSets[7].slot(MaterialTextureSlot::Emission);
+            world.component<DemoSkyToggle>().add(flecs::Singleton);
+            world.set<DemoSkyToggle>({.hdrSkyEntity = hdrSkyTex, .usingTexture = opts.useSkyTexture});
+            if (opts.useSkyTexture && hdrSkyTex.is_valid()) {
+                Assets::setSkyTexture(world, hdrSkyTex, 0.0f, 1.0f);
+            }
 
             // Register all procedural meshes (16 distinct geometries -> shared BLASes!)
             auto mSanctuaryFloor = Detail::registerProcMesh(world, "Mesh::SanctuaryFloor",
@@ -164,55 +129,40 @@ namespace LynnDemo {
             auto mAltarGlowRing  = Detail::registerProcMesh(world, "Mesh::AltarGlowRing",
                 Proc::createPolygonalRing(16u, 2.45f, 2.75f, 0.16f, 0.02f));
             auto mFiligreePanel  = Detail::registerProcMesh(world, "Mesh::FiligreePanel",
-                Proc::createBeveledBox({2.65f, 4.35f, 0.04f}, 0.01f, 1u));
+                Proc::createBeveledBox({2.65f, 4.35f, 0.025f}, 0.0f, 1u));
             auto mBeaconCrystal  = Detail::registerProcMesh(world, "Mesh::BeaconCrystal",
                 Proc::createOctahedron(0.32f, true));
 
-            // Shared material presets
-            const Component::Material matObsidian{
-                .albedo       = {0.032f, 0.040f, 0.058f, 1.0f},
-                .roughness    = 0.07f,
-                .metallic     = 0.28f,
-                .reflectivity = 0.86f
-            };
-            const Component::Material matDarkTitanium{
-                .albedo       = {0.22f, 0.25f, 0.31f, 1.0f},
-                .roughness    = 0.20f,
-                .metallic     = 0.92f,
-                .reflectivity = 0.72f
-            };
-            const Component::Material matAntiqueGold{
-                .albedo       = {0.95f, 0.74f, 0.34f, 1.0f},
-                .roughness    = 0.15f,
-                .metallic     = 0.96f,
-                .reflectivity = 0.88f
-            };
-            const Component::Material matCopperBronze{
-                .albedo       = {0.82f, 0.44f, 0.24f, 1.0f},
-                .roughness    = 0.18f,
-                .metallic     = 0.94f,
-                .reflectivity = 0.80f
-            };
-            const Component::Material matIridescent{
-                .albedo       = {0.72f, 0.82f, 0.96f, 1.0f},
-                .roughness    = 0.09f,
-                .metallic     = 0.96f,
-                .reflectivity = 0.90f
-            };
-            const Component::Material matSapphireGlass{
-                .albedo       = {0.56f, 0.90f, 1.00f, 1.0f},
-                .roughness    = 0.04f,
-                .metallic     = 0.0f,
-                .ior          = 1.68f,
-                .reflectivity = 0.95f
-            };
-            const Component::Material matAmethystGlass{
-                .albedo       = {0.88f, 0.56f, 1.00f, 1.0f},
-                .roughness    = 0.04f,
-                .metallic     = 0.0f,
-                .ior          = 1.62f,
-                .reflectivity = 0.95f
-            };
+            // Shared AAA 8-slot ProcTex material presets (calibrated normalStrength & roughness for zero specular fireflies!)
+            const Component::Material matObsidian = astralSets[0].toComponentMaterial(
+                {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 0.88f, {0.0f, 0.0f, 0.0f, 0.0f}, {2.0f, 2.0f}, 0.35f);
+
+            const Component::Material matAntiqueGold = astralSets[1].toComponentMaterial(
+                {1.05f, 1.02f, 0.96f, 1.0f}, 1.0f, 1.0f, 0.86f, {0.0f, 0.0f, 0.0f, 1.0f}, {2.0f, 1.0f}, 0.52f);
+
+            const Component::Material matDarkTitanium = astralSets[2].toComponentMaterial(
+                {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 0.72f, {0.0f, 0.0f, 0.0f, 1.0f}, {2.0f, 2.0f}, 0.55f);
+
+            const Component::Material matCopperBronze = astralSets[3].toComponentMaterial(
+                {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 0.76f, {0.0f, 0.0f, 0.0f, 1.0f}, {2.0f, 2.0f}, 0.60f);
+
+            const Component::Material matIridescent = astralSets[4].toComponentMaterial(
+                {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 0.90f, {0.0f, 0.0f, 0.0f, 1.0f}, {2.0f, 2.0f}, 0.45f);
+
+            Component::Material matSapphireGlass{};
+            matSapphireGlass.textures[static_cast<uint32_t>(MaterialTextureSlot::Detail)] =
+                astralSets[6].slot(MaterialTextureSlot::Detail);
+            matSapphireGlass.albedo       = {0.56f, 0.90f, 1.00f, 1.0f};
+            matSapphireGlass.roughness    = 0.04f;
+            matSapphireGlass.metallic     = 0.0f;
+            matSapphireGlass.ior          = 1.68f;
+            matSapphireGlass.reflectivity = 0.95f;
+            matSapphireGlass.detailUvScale = 2.0f;
+
+            Component::Material matAmethystGlass = matSapphireGlass;
+            matAmethystGlass.albedo = {0.88f, 0.56f, 1.00f, 1.0f};
+            matAmethystGlass.ior    = 1.62f;
+
             const Component::Material matCyanRune{
                 .albedo       = {0.12f, 0.88f, 1.00f, 1.0f},
                 .emission     = {0.18f, 1.95f, 2.55f, 1.0f},
@@ -234,13 +184,8 @@ namespace LynnDemo {
                 .metallic     = 0.5f,
                 .reflectivity = 0.35f
             };
-            const Component::Material matFiligree{
-                .textures     = {texMandala, {}, {}, {}, {}},
-                .albedo       = {1.0f, 1.0f, 1.0f, 1.0f},
-                .roughness    = 0.18f,
-                .metallic     = 0.92f,
-                .reflectivity = 0.75f
-            };
+            const Component::Material matFiligree = astralSets[5].toComponentMaterial(
+                {1.0f, 1.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 0.80f, {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f}, 1.0f);
 
             // Helper to spawn a GPU renderable entity with one child Mesh
             auto spawnPiece = [&](const std::string& name,

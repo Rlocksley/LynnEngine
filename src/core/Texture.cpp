@@ -1,14 +1,20 @@
 #include "Texture.hpp"
 #include "Device.hpp"
 #include "PhysicalDevice.hpp"
+#include <glm/gtc/packing.hpp>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 
 namespace Lynn::Core {
 
-    TextureCpu::TextureCpu(uint32_t w, uint32_t h, std::shared_ptr<uint8_t[]> px, VkFormat fmt)
-        : width(w), height(h), pixels(std::move(px)), vkFormat(fmt) {}
+    TextureCpu::TextureCpu(uint32_t w, uint32_t h, std::shared_ptr<uint8_t[]> px,
+                           VkFormat fmt,
+                           VkSamplerAddressMode addrU,
+                           VkSamplerAddressMode addrV,
+                           bool genMips)
+        : width(w), height(h), pixels(std::move(px)), vkFormat(fmt),
+          addressModeU(addrU), addressModeV(addrV), generateMipmaps(genMips) {}
 
     TextureCpu::TextureCpu(const std::string& filePath, VkFormat fmt)
         : vkFormat(fmt) {
@@ -31,6 +37,20 @@ namespace Lynn::Core {
         return TextureCpu(static_cast<uint32_t>(w), static_cast<uint32_t>(h), std::move(px), fmt);
     }
 
+    TextureCpu TextureCpu::fromFloatRgba(uint32_t w, uint32_t h,
+                                         const glm::vec4* linearPixels,
+                                         VkSamplerAddressMode addrU,
+                                         VkSamplerAddressMode addrV,
+                                         bool genMips) {
+        const size_t n = static_cast<size_t>(w) * h;
+        std::shared_ptr<uint8_t[]> raw(new uint8_t[n * 8u]);
+        auto* dst = reinterpret_cast<uint64_t*>(raw.get());
+        for (size_t i = 0; i < n; ++i) {
+            dst[i] = glm::packHalf4x16(linearPixels[i]);
+        }
+        return TextureCpu(w, h, std::move(raw), VK_FORMAT_R16G16B16A16_SFLOAT, addrU, addrV, genMips);
+    }
+
     Texture::Texture(uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags imageUsage,
                      VkImageAspectFlags imageAspect, const TextureParameters& params)
         : width(w), height(h), format(fmt), usage(imageUsage), aspect(imageAspect), parameters(params) {
@@ -39,7 +59,11 @@ namespace Lynn::Core {
             (aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0u) {
             VkFormatProperties fmtProps{};
             vkGetPhysicalDeviceFormatProperties(vkPhysicalDevice, format, &fmtProps);
-            if ((fmtProps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u) {
+            const VkFormatFeatureFlags needed =
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                VK_FORMAT_FEATURE_BLIT_DST_BIT;
+            if ((fmtProps.optimalTilingFeatures & needed) == needed) {
                 mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1u;
                 usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
             }

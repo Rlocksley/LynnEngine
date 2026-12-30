@@ -40,15 +40,15 @@ namespace Lynn::Core {
         MeshInstance(const Mesh& m, MeshId slotId) : mesh(m), id(slotId) {}
     };
 
-    static_assert(sizeof(Mesh) == 112);
-    static_assert(offsetof(Mesh, transformId)      == 80);
-    static_assert(offsetof(Mesh, pipelineId)       == 84);
-    static_assert(offsetof(Mesh, geometryInfoId)   == 88);
-    static_assert(offsetof(Mesh, valid)            == 92);
-    static_assert(offsetof(Mesh, localTransformId) == 96);
-    static_assert(offsetof(Mesh, flags)            == 100);
-    static_assert(offsetof(Mesh, visibilityMask)   == 104);
-    static_assert(offsetof(MeshInstance, id)       == 112);
-    static_assert(sizeof(MeshInstance)             == 128);
+    static_assert(sizeof(Mesh) == 176);
+    static_assert(offsetof(Mesh, transformId)      == 144);
+    static_assert(offsetof(Mesh, pipelineId)       == 148);
+    static_assert(offsetof(Mesh, geometryInfoId)   == 152);
+    static_assert(offsetof(Mesh, valid)            == 156);
+    static_assert(offsetof(Mesh, localTransformId) == 160);
+    static_assert(offsetof(Mesh, flags)            == 164);
+    static_assert(offsetof(Mesh, visibilityMask)   == 168);
+    static_assert(offsetof(MeshInstance, id)       == 176);
+    static_assert(sizeof(MeshInstance)             == 192);
 
 } // namespace Lynn::Core

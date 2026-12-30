@@ -41,9 +41,12 @@ namespace Lynn::Core {
             }
 
             TextureParameters params{};
-            params.generateMipmaps = (cpuTex.width > 1u && cpuTex.height > 1u);
+            params.generateMipmaps  = cpuTex.generateMipmaps && (cpuTex.width > 1u && cpuTex.height > 1u);
+            params.addressModeU     = cpuTex.addressModeU;
+            params.addressModeV     = cpuTex.addressModeV;
+            params.addressModeW     = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             params.anisotropyEnable = VK_TRUE;
-            params.maxAnisotropy = 16.0f;
+            params.maxAnisotropy    = 16.0f;
 
             auto tex = std::make_shared<Texture>(
                 cpuTex.width, cpuTex.height, cpuTex.vkFormat,
@@ -85,7 +88,7 @@ namespace Lynn::Core {
             }
 
             for (const auto& inst : pendingUploads_) {
-                const uint32_t byteCount = inst.texture.width * inst.texture.height * 4u;
+                const uint32_t byteCount = static_cast<uint32_t>(inst.texture.byteSize());
                 BufferInterface<uint8_t> staging(byteCount, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
                 std::memcpy(staging.pMemory, inst.texture.pixels.get(), byteCount);
                 textureVec_[inst.id]->recordCopy(cmd.vkCommandBuffer, staging.vkBuffer);

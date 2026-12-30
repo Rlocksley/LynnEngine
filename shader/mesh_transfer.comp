@@ -4,35 +4,36 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 struct Material {
-    uvec4 textureIds;
-    vec4  albedo;
-    vec4  ambient;
-    vec4  emission;
-    float roughness;
-    float metallic;
-    uint  emissionTextureId;
-    uint  rtParamsPacked;
-}; // 80 B
+    uvec4 texIds0;          // offset   0: Albedo, Normal, ORM, Specular
+    uvec4 texIds1;          // offset  16: Anisotropy, SurfaceParams, Emission, Detail
+    vec4  albedo;           // offset  32
+    vec4  ambient;          // offset  48
+    vec4  emission;         // offset  64
+    vec4  specularColor;    // offset  80
+    vec4  pbrParams;        // offset  96: roughness, metallic, ior, reflectivity
+    vec4  coatAnisoSubsurf; // offset 112: clearcoat, clearcoatRoughness, anisotropy, subsurface
+    vec4  uvDetailParams;   // offset 128: uvScale.xy, detailUvScale, normalStrength
+}; // 144 B
 
 struct Mesh {
     Material material;
-    uint     transformId;      // offset 80
-    uint     pipeId;           // offset 84
-    uint     geometryInfoId;   // offset 88
-    uint     valid;            // offset 92
-    uint     localTransformId; // offset 96
-    uint     flags;            // offset 100
-    uint     visibilityMask;   // offset 104
-    uint     _pad0;            // offset 108
-}; // 112 B (matches C++ Lynn::Core::Mesh)
+    uint     transformId;      // offset 144
+    uint     pipeId;           // offset 148
+    uint     geometryInfoId;   // offset 152
+    uint     valid;            // offset 156
+    uint     localTransformId; // offset 160
+    uint     flags;            // offset 164
+    uint     visibilityMask;   // offset 168
+    uint     _pad0;            // offset 172
+}; // 176 B (matches C++ Lynn::Core::Mesh)
 
 struct MeshInstance {
     Mesh mesh;
-    uint meshId;
+    uint meshId; // offset 176
     uint _pad0;
     uint _pad1;
     uint _pad2;
-}; // 128 B
+}; // 192 B
 
 layout(set = 0, binding = 0, scalar) readonly buffer InInstances {
     MeshInstance instances[];

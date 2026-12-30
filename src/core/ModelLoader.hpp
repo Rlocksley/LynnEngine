@@ -376,22 +376,25 @@ namespace Lynn::Assets {
             }
             mat.textures[1] = normalTex;
 
-            // Slot 2: Roughness / MetallicRoughness (Linear UNORM)
+            // Slot 2: ORM / MetallicRoughness (glTF standard R=AO, G=Roughness, B=Metallic)
             flecs::entity roughTex = Detail::loadMaterialTexture(
                 world, scene, aim, aiTextureType_DIFFUSE_ROUGHNESS, VK_FORMAT_R8G8B8A8_UNORM, modelDir, prefabName, texCache, manifest);
             if (!roughTex.is_valid()) {
                 roughTex = Detail::loadMaterialTexture(
                     world, scene, aim, aiTextureType_UNKNOWN, VK_FORMAT_R8G8B8A8_UNORM, modelDir, prefabName, texCache, manifest);
             }
-            mat.textures[2] = roughTex;
+            if (!roughTex.is_valid()) {
+                roughTex = Detail::loadMaterialTexture(
+                    world, scene, aim, aiTextureType_METALNESS, VK_FORMAT_R8G8B8A8_UNORM, modelDir, prefabName, texCache, manifest);
+            }
+            mat.textures[static_cast<uint32_t>(MaterialTextureSlot::Orm)] = roughTex;
 
-            // Slot 3: Metallic (Linear UNORM)
-            flecs::entity metalTex = Detail::loadMaterialTexture(
-                world, scene, aim, aiTextureType_METALNESS, VK_FORMAT_R8G8B8A8_UNORM, modelDir, prefabName, texCache, manifest);
-            mat.textures[3] = metalTex;
+            // Slot 3: Specular tint / level (sRGB)
+            mat.textures[static_cast<uint32_t>(MaterialTextureSlot::Specular)] = Detail::loadMaterialTexture(
+                world, scene, aim, aiTextureType_SPECULAR, VK_FORMAT_R8G8B8A8_SRGB, modelDir, prefabName, texCache, manifest);
 
-            // Slot 4: Emission (sRGB)
-            mat.textures[4] = Detail::loadMaterialTexture(
+            // Slot 6: Emission (sRGB)
+            mat.textures[static_cast<uint32_t>(MaterialTextureSlot::Emission)] = Detail::loadMaterialTexture(
                 world, scene, aim, aiTextureType_EMISSIVE, VK_FORMAT_R8G8B8A8_SRGB, modelDir, prefabName, texCache, manifest);
 
             parsedMaterials[i] = mat;

@@ -112,6 +112,15 @@ namespace Lynn::Assets {
         GetChannel(world).send(EcsRequest::SetMissShader{rayType, path});
     }
 
+    inline void setSkyTexture(const flecs::world& world, flecs::entity skyTex,
+                              float rotationRad = 0.0f, float intensity = 1.0f) {
+        GetChannel(world).send(EcsRequest::SetSkyTexture{skyTex.id(), rotationRad, intensity});
+    }
+
+    inline void clearSkyTexture(const flecs::world& world) {
+        GetChannel(world).send(EcsRequest::SetSkyTexture{0u, 0.0f, 1.0f});
+    }
+
     inline void updateRayTracingConfig(flecs::world& world, const RayTracingConfig& cfg) {
         GetChannel(world).send(EcsRequest::UpdateRayTracingConfig{cfg});
     }

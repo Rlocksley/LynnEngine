@@ -24,27 +24,28 @@ struct Transform {
 }; // 176 B (matches C++ Lynn::Core::Transform)
 
 struct Material {
-    uvec4 textureIds;
+    uvec4 texIds0;
+    uvec4 texIds1;
     vec4  albedo;
     vec4  ambient;
     vec4  emission;
-    float roughness;
-    float metallic;
-    uint  emissionTextureId;
-    uint  rtParamsPacked;
-}; // 80 B
+    vec4  specularColor;
+    vec4  pbrParams;
+    vec4  coatAnisoSubsurf;
+    vec4  uvDetailParams;
+}; // 144 B
 
 struct Mesh {
     Material material;
-    uint     transformId;      // offset 80
-    uint     pipeId;           // offset 84
-    uint     geometryInfoId;   // offset 88
-    uint     valid;            // offset 92
-    uint     localTransformId; // offset 96
-    uint     flags;            // offset 100
-    uint     visibilityMask;   // offset 104
-    uint     _pad0;            // offset 108
-}; // 112 B (matches C++ Lynn::Core::Mesh)
+    uint     transformId;      // offset 144
+    uint     pipeId;           // offset 148
+    uint     geometryInfoId;   // offset 152
+    uint     valid;            // offset 156
+    uint     localTransformId; // offset 160
+    uint     flags;            // offset 164
+    uint     visibilityMask;   // offset 168
+    uint     _pad0;            // offset 172
+}; // 176 B (matches C++ Lynn::Core::Mesh)
 
 struct GeometryInfo {
     vec4     boundingSphere;

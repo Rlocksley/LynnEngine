@@ -2,6 +2,7 @@
 #include "Device.hpp"
 #include "PhysicalDevice.hpp"
 #include "Shader.hpp"
+#include <glm/gtc/packing.hpp>
 
 namespace Lynn::Core {
 
@@ -193,6 +194,12 @@ namespace Lynn::Core {
         missShaderPaths_[rayType] = path;
         baseLibDirty_ = true;
         pipelineDirty_ = true;
+    }
+
+    void RayTracingPipelinePackage::setSkyTexture(uint32_t skyTextureId, float rotationRad, float intensity) {
+        skyTextureId_   = skyTextureId;
+        skyRotationRad_ = rotationRad;
+        skyIntensity_   = intensity;
     }
 
     void RayTracingPipelinePackage::setRayTracingConfig(const RayTracingConfig& config) {
@@ -626,6 +633,8 @@ namespace Lynn::Core {
         pc.samplesPerPixel = std::max(1u, config_.samplesPerPixel);
         pc.lightCount      = lightCount;
         pc.exposure        = config_.exposure;
+        pc.skyTextureId    = skyTextureId_;
+        pc.skyParamsPacked = glm::packHalf2x16(glm::vec2(skyRotationRad_, skyIntensity_));
 
         const VkShaderStageFlags allRtStages =
             VK_SHADER_STAGE_RAYGEN_BIT_KHR |

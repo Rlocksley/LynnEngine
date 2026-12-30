@@ -11,6 +11,7 @@ target_link_libraries(lynn_app PUBLIC
     lynn_core
     lynn_component
     lynn_shape
+    lynn_proctex
 )
 
 target_compile_features(lynn_app PUBLIC cxx_std_20)

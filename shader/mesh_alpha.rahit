@@ -5,8 +5,8 @@ hitAttributeEXT vec2 attribs;
 
 void main() {
     uint meshId = uint(gl_InstanceCustomIndexEXT);
-    Mesh m = uMeshes.meshes[meshId];
-    GeometryInfo geo = uGeometries.infos[m.geometryInfoId];
+    uint geoId = uMeshes.meshes[meshId].geometryInfoId;
+    GeometryInfo geo = uGeometries.infos[geoId];
 
     VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
     IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
@@ -17,11 +17,14 @@ void main() {
     uint i2 = iBuf.indices[prim * 3u + 2u];
 
     vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
-    vec2 uv = vBuf.vertices[i0].texCoord * bary.x
-            + vBuf.vertices[i1].texCoord * bary.y
-            + vBuf.vertices[i2].texCoord * bary.z;
+    vec2 uvScale = uMeshes.meshes[meshId].material.uvDetailParams.xy;
+    vec2 uv = (vBuf.vertices[i0].texCoord * bary.x
+             + vBuf.vertices[i1].texCoord * bary.y
+             + vBuf.vertices[i2].texCoord * bary.z) * uvScale;
 
-    float alpha = m.material.albedo.a * lynnSampleTexture(m.material.textureIds.x, uv, vec4(1.0)).a;
+    uint albedoTex = uMeshes.meshes[meshId].material.texIds0.x;
+    float alpha = uMeshes.meshes[meshId].material.albedo.a
+                * lynnSampleTextureLod(albedoTex, uv, 0.0, vec4(1.0)).a;
     if (alpha < 0.5) {
         ignoreIntersectionEXT;
     }
