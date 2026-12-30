@@ -6,7 +6,8 @@ layout(location = 0) rayPayloadInEXT RayPayload payload;
 hitAttributeEXT vec2 attribs;
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 V = normalize(-gl_WorldRayDirectionEXT);
 
     // Subtle tinted base contribution + strong crisp mirror reflection bounce
@@ -16,7 +17,6 @@ void main() {
         s.baseColor, min(s.roughness, 0.15), max(s.metallic, 0.85));
 
     payload.radiance = direct * (1.0 - refl) + s.emission;
-    payload.hitT     = gl_HitTEXT;
     payload.flags    = LYNN_PAYLOAD_DID_HIT;
 
     if (payload.bounceDepth < pc.maxBounces) {
@@ -25,6 +25,7 @@ void main() {
         payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
         payload.nextDir     = reflect(gl_WorldRayDirectionEXT, s.shadingNormal);
         payload.attenuation = mix(vec3(refl), F, 0.35) * mix(vec3(1.0), s.baseColor, 0.25);
+        lynnPropagateRayCone(payload, s, s.roughness * s.roughness * 0.15);
         payload.flags      |= LYNN_PAYLOAD_CONTINUE;
     }
 }

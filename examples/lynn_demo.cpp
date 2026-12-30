@@ -29,6 +29,10 @@ int main(int argc, char** argv) {
             opts.useSkyTexture = true;
         } else if (arg == "--hi-res") {
             opts.texSize = 1024u;
+        } else if (arg == "--no-lod") {
+            opts.enableLod = false;
+        } else if (arg == "--debug" && i + 1 < argc) {
+            opts.lodDebugMode = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--1080p") {
             width = 1920u;
             height = 1080u;
@@ -56,11 +60,16 @@ int main(int argc, char** argv) {
 
     auto sceneCfg = Lynn::Core::RenderSceneConfig::GameDefault();
     sceneCfg.rayTracing = Lynn::RayTracingConfig{
-        .maxBounces      = 7u,
-        .samplesPerPixel = 1u,
-        .exposure        = 1.04f,
-        .bloomIntensity  = opts.bloomEnabled ? 0.22f : 0.0f,
-        .bloomThreshold  = 1.28f
+        .maxBounces            = 7u,
+        .samplesPerPixel       = 1u,
+        .exposure              = 1.04f,
+        .bloomIntensity        = opts.bloomEnabled ? 0.22f : 0.0f,
+        .bloomThreshold        = 1.28f,
+        .enableLod             = opts.enableLod,
+        .enableDistanceCulling = true,
+        .lodBias               = 0.0f,
+        .lodHysteresis         = 0.12f,
+        .lodDebugMode          = static_cast<Lynn::LodDebugMode>(std::min(opts.lodDebugMode, 2u))
     };
 
     Lynn::App app("LynnEngine — The Astral Tesseract (Press SPACE for Flying Clip)", width, height, sceneCfg);

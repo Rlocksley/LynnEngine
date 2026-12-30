@@ -10,8 +10,32 @@
 #include "GeometryPackage.hpp"
 #include "TransformPackage.hpp"
 #include "MeshPackage.hpp"
+#include "PipelineConfig.hpp"
 
 namespace Lynn::Core {
+
+    // Per-frame GPU runtime LOD state matching shader/tlas_build_instances.comp & lynn_rt_common.glsl
+    struct MeshLodRuntime {
+        uint32_t activeGeometryInfoId{INVALID_INDEX}; // Selected LOD GeometryInfoId for this frame's TLAS
+        uint32_t packedState{0u};                     // bits[0..1]=prevLod, bits[2..3]=prevCullTier, bit4=initialized
+    };
+    static_assert(sizeof(MeshLodRuntime) == 8);
+
+    struct LodStats {
+        uint32_t lodCounts[MAX_GEOMETRY_LODS]{0u, 0u, 0u, 0u};
+        uint32_t shadowOnlyCount{0u};
+        uint32_t culledCount{0u};
+        uint32_t totalActive{0u};
+    };
+
+    struct TlasBuildPushConstants {
+        glm::vec4 camPosAndFovTan{0.0f, 0.0f, 5.0f, 1.4f}; // xyz=camera pos, w=2*tan(fovY*0.5)
+        uint32_t  meshHighWater{0u};
+        float     globalLodScale{1.0f};                    // exp2(RayTracingConfig::lodBias)
+        float     hysteresis{0.12f};
+        uint32_t  flags{3u};                               // bit0=enableLod, bit1=enableDistanceCulling
+    };
+    static_assert(sizeof(TlasBuildPushConstants) == 32);
 
     struct BlasEntry {
         VkAccelerationStructureKHR handle{VK_NULL_HANDLE};
@@ -50,6 +74,16 @@ namespace Lynn::Core {
             GeometryPackage& geometries,
             DeferredDeletionQueue& deletionQueue);
 
+        // Zero-stall readback of GPU atomic LOD counters from frameIndex (fence already signaled).
+        void processLodTelemetryReadback(uint32_t frameIndex);
+
+        // Marks TLAS dirty when camera translation/FOV or LOD settings change (for GPU-driven LOD selection).
+        void checkCameraLodDirty(
+            const glm::vec3& camPos,
+            float fovRadians,
+            const RayTracingConfig& rtCfg,
+            bool hasLodAssets);
+
         void markTlasDirty() { tlasDirtyFrames_ = MAX_FRAMES_IN_FLIGHT; }
 
         // Stage 3: Batched budgeted BLAS builds + compaction size queries + ready compaction copies.
@@ -58,13 +92,19 @@ namespace Lynn::Core {
             const Command& cmd,
             DeferredDeletionQueue& deletionQueue);
 
-        // Stage 4 & 5: GPU compute TLAS instance builder + double-buffered TLAS build.
+        // Stage 4 & 5: GPU compute TLAS instance + LOD builder -> double-buffered TLAS build.
         void recordTlasBuild(
             uint32_t frameIndex,
             uint32_t meshHighWater,
+            const glm::vec3& camPos,
+            float fovRadians,
+            const RayTracingConfig& rtCfg,
             const Command& cmd);
 
         const std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT>& getTlasArray() const { return tlas_; }
+        const BufferGpu<MeshLodRuntime>& getMeshLodRuntimeBuffer() const { return meshLodRuntimeBuffer_; }
+        const LodStats& getLodStats() const { return latestLodStats_; }
+        std::string formatLodSummary() const;
         bool hasPendingBlasWork() const { return !pendingBuilds_.empty() || !pendingCompactions_.empty(); }
 
     private:
@@ -114,8 +154,20 @@ namespace Lynn::Core {
         std::vector<PendingCompactionCopy> pendingCompactions_;
         std::array<std::vector<PendingCompactionCopy>, MAX_FRAMES_IN_FLIGHT> inFlightCompactions_;
 
-        // Double-buffered GPU-driven TLAS
+        // Double-buffered GPU-driven TLAS + Per-Frame MeshLodRuntime + Zero-Stall Atomic Telemetry
         BufferGpu<VkAccelerationStructureInstanceKHR> tlasInstanceBuffer_;
+        BufferGpu<MeshLodRuntime> meshLodRuntimeBuffer_;
+        BufferHostGpu<uint32_t> lodCountersBuffer_;
+        std::array<bool, MAX_FRAMES_IN_FLIGHT> lodCountersSubmitted_{};
+        LodStats latestLodStats_{};
+
+        glm::vec3 lastLodCamPos_{std::numeric_limits<float>::max()};
+        float     lastLodFovRad_{-1.0f};
+        bool      lastEnableLod_{true};
+        bool      lastEnableCull_{true};
+        float     lastLodBias_{0.0f};
+        float     lastLodHyst_{0.12f};
+
         std::array<std::unique_ptr<Buffer<uint8_t>>, MAX_FRAMES_IN_FLIGHT> tlasStorage_;
         std::array<std::unique_ptr<Buffer<uint8_t>>, MAX_FRAMES_IN_FLIGHT> tlasScratch_;
         std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT> tlas_{};

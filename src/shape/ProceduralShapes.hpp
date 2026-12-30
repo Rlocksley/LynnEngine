@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Shape.hpp"
+#include "MeshSimplifier.hpp"
 
 namespace Lynn::Shape::Procedural {
 
@@ -119,5 +120,59 @@ namespace Lynn::Shape::Procedural {
         float radius = 12.0f,
         float thickness = 0.6f,
         float bevel = 0.12f);
+
+    // --- Exact Analytic Multi-Tessellation LOD Chains (LOD0..LOD3) ---
+    MeshLodChain createSphereLodChain(
+        float radius = 1.0f,
+        uint32_t sectorsLod0 = 64u,
+        uint32_t stacksLod0 = 36u,
+        const glm::vec4& screenThresholds = {0.20f, 0.09f, 0.035f, 0.004f});
+
+    MeshLodChain createBeveledTorusLodChain(
+        float majorRadius = 2.0f,
+        float minorRadius = 0.25f,
+        uint32_t majorSegsLod0 = 72u,
+        uint32_t minorSegsLod0 = 12u,
+        bool flatMinor = true,
+        const glm::vec4& screenThresholds = {0.22f, 0.10f, 0.040f, 0.004f});
+
+    MeshLodChain createPolygonalRingLodChain(
+        uint32_t sidesLod0 = 32u,
+        float innerRadius = 1.5f,
+        float outerRadius = 2.0f,
+        float height = 0.4f,
+        float bevel = 0.05f,
+        const glm::vec4& screenThresholds = {0.22f, 0.10f, 0.040f, 0.004f});
+
+    MeshLodChain createGearRingLodChain(
+        uint32_t teethLod0 = 32u,
+        float innerRadius = 1.5f,
+        float rootRadius = 1.9f,
+        float tipRadius = 2.25f,
+        float height = 0.35f,
+        const glm::vec4& screenThresholds = {0.24f, 0.11f, 0.045f, 0.004f});
+
+    MeshLodChain createArchGateLodChain(
+        float spanWidth = 6.0f,
+        float height = 7.0f,
+        float depth = 1.2f,
+        float thickness = 0.75f,
+        uint32_t archSegsLod0 = 24u,
+        const glm::vec4& screenThresholds = {0.25f, 0.12f, 0.050f, 0.003f});
+
+    MeshLodChain createTwistedRibbonLodChain(
+        float radius = 2.0f,
+        float height = 16.0f,
+        float turns = 2.0f,
+        float ribbonWidth = 0.45f,
+        float thickness = 0.12f,
+        uint32_t stepsLod0 = 112u,
+        const glm::vec4& screenThresholds = {0.25f, 0.12f, 0.050f, 0.003f});
+
+    MeshLodChain createGeodesicFrameLodChain(
+        float radius = 3.0f,
+        float strutRadius = 0.08f,
+        uint32_t subdivisionsLod0 = 1u,
+        const glm::vec4& screenThresholds = {0.22f, 0.10f, 0.040f, 0.003f});
 
 } // namespace Lynn::Shape::Procedural

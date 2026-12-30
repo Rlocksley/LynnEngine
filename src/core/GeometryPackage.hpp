@@ -13,25 +13,34 @@ namespace Lynn::Core {
 
     using GeometryInfoId = uint32_t;
 
-    // 64-byte naturally aligned GPU geometry descriptor matching shader/lynn_rt_common.glsl
+    // 96-byte naturally aligned GPU geometry descriptor matching shader/lynn_rt_common.glsl
+    // Carries asset-level LOD0..LOD3 chain links & screen-space projected diameter thresholds!
     struct GeometryInfo {
-        glm::vec4 boundingSphere{0.0f}; // offset 0
-        uint64_t  vertexAddress{0u};    // offset 16
-        uint64_t  indexAddress{0u};     // offset 24
-        uint64_t  blasAddress{0u};      // offset 32
-        uint32_t  vertexCount{0u};      // offset 40
-        uint32_t  indexCount{0u};       // offset 44
-        uint32_t  flags{0u};            // offset 48
-        uint32_t  _pad0{0u};            // offset 52
-        uint32_t  _pad1{0u};            // offset 56
-        uint32_t  _pad2{0u};            // offset 60
+        glm::vec4 boundingSphere{0.0f};                    // offset  0 (16 B): xyz=local center, w=local radius
+        uint64_t  vertexAddress{0u};                       // offset 16 ( 8 B)
+        uint64_t  indexAddress{0u};                        // offset 24 ( 8 B)
+        uint64_t  blasAddress{0u};                         // offset 32 ( 8 B)
+        uint32_t  vertexCount{0u};                         // offset 40 ( 4 B)
+        uint32_t  indexCount{0u};                          // offset 44 ( 4 B)
+        uint32_t  flags{0u};                               // offset 48 ( 4 B)
+        uint32_t  lodCount{1u};                            // offset 52 ( 4 B): 1..4
+        uint32_t  lodGeometryIds[MAX_GEOMETRY_LODS]{       // offset 56 (16 B): [0]=self, [1..3]=child LOD infoIds
+            INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX
+        };
+        glm::vec4 lodThresholds{0.18f, 0.08f, 0.03f, 0.0f}; // offset 72 (16 B): x=0->1, y=1->2, z=2->3, w=cull
+        uint32_t  lodLevel{0u};                            // offset 88 ( 4 B): 0..3 (tier index for heatmap)
+        uint32_t  _pad0{0u};                               // offset 92 ( 4 B)
     };
 
     static_assert(offsetof(GeometryInfo, boundingSphere) == 0);
     static_assert(offsetof(GeometryInfo, vertexAddress)  == 16);
     static_assert(offsetof(GeometryInfo, indexAddress)   == 24);
     static_assert(offsetof(GeometryInfo, blasAddress)    == 32);
-    static_assert(sizeof(GeometryInfo) == 64);
+    static_assert(offsetof(GeometryInfo, lodCount)       == 52);
+    static_assert(offsetof(GeometryInfo, lodGeometryIds) == 56);
+    static_assert(offsetof(GeometryInfo, lodThresholds)  == 72);
+    static_assert(offsetof(GeometryInfo, lodLevel)       == 88);
+    static_assert(sizeof(GeometryInfo) == 96);
 
     class GeometryPackage {
     public:
@@ -60,44 +69,55 @@ namespace Lynn::Core {
             std::vector<uint32_t> indices) {
             LYNN_ASSERT(entityToInfoId_.find(entity) == entityToInfoId_.end(),
                 "GeometryPackage", "addGeometry", "Geometry entity already registered.");
-            LYNN_ASSERT(!vertices.empty() && !indices.empty() && (indices.size() % 3 == 0),
-                "GeometryPackage", "addGeometry", "Invalid vertex/index counts.");
+            const GeometryInfoId id = allocateSingleGeometry(std::move(vertices), std::move(indices), 0u);
+            infos_[id].lodCount = 1u;
+            infos_[id].lodGeometryIds[0] = id;
+            infos_[id].lodThresholds = {0.18f, 0.08f, 0.03f, 0.0f}; // single-LOD: never auto-culled unless entity overrides
+            markInfoDirty(id);
+            entityToInfoId_.emplace(entity, id);
+            return id;
+        }
 
-            const VertexRange vRange = vertexBuffer_.allocate(static_cast<uint32_t>(vertices.size()));
-            const IndexRange  iRange = indexBuffer_.allocate(static_cast<uint32_t>(indices.size()));
-            const GeometryInfoId infoId = infoBuffer_.allocate();
+        // Registers 1..4 LOD tiers atomically under one GeometryEntity!
+        // Returns all allocated GeometryInfoIds (index 0 = canonical LOD0 entity ID).
+        std::vector<GeometryInfoId> addGeometryLodChain(
+            GeometryEntity entity,
+            std::vector<std::pair<std::vector<Vertex::Mesh>, std::vector<uint32_t>>> lodLevels,
+            const glm::vec4& screenThresholds) {
+            LYNN_ASSERT(entityToInfoId_.find(entity) == entityToInfoId_.end(),
+                "GeometryPackage", "addGeometryLodChain", "Geometry entity already registered.");
+            LYNN_ASSERT(!lodLevels.empty(),
+                "GeometryPackage", "addGeometryLodChain", "At least 1 LOD level is required.");
 
-            GeometryInfo info{};
-            info.vertexAddress = vertexBuffer_.address + static_cast<uint64_t>(vRange.offset) * sizeof(Vertex::Mesh);
-            info.indexAddress  = indexBuffer_.address  + static_cast<uint64_t>(iRange.offset) * sizeof(uint32_t);
-            info.blasAddress   = 0u;
-            info.vertexCount   = vRange.size;
-            info.indexCount    = iRange.size;
+            const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(lodLevels.size()), MAX_GEOMETRY_LODS);
+            std::vector<GeometryInfoId> ids;
+            ids.reserve(count);
 
-            glm::vec3 minP = vertices.front().position;
-            glm::vec3 maxP = minP;
-            for (const auto& v : vertices) {
-                minP = glm::min(minP, v.position);
-                maxP = glm::max(maxP, v.position);
+            for (uint32_t lvl = 0u; lvl < count; ++lvl) {
+                ids.push_back(allocateSingleGeometry(
+                    std::move(lodLevels[lvl].first),
+                    std::move(lodLevels[lvl].second),
+                    lvl));
             }
-            const glm::vec3 center = 0.5f * (minP + maxP);
-            float radius = 0.0f;
-            for (const auto& v : vertices) {
-                radius = std::max(radius, glm::distance(v.position, center));
-            }
-            info.boundingSphere = glm::vec4(center, radius);
 
-            if (infoId >= infos_.size()) {
-                infos_.resize(static_cast<size_t>(infoId) + 1);
-                allocs_.resize(static_cast<size_t>(infoId) + 1);
+            const GeometryInfoId baseId = ids[0];
+            infos_[baseId].lodCount = count;
+            infos_[baseId].lodThresholds = screenThresholds;
+            for (uint32_t lvl = 0u; lvl < MAX_GEOMETRY_LODS; ++lvl) {
+                infos_[baseId].lodGeometryIds[lvl] = (lvl < count) ? ids[lvl] : INVALID_INDEX;
             }
-            infos_[infoId] = info;
-            allocs_[infoId] = {vRange, iRange, true};
+            markInfoDirty(baseId);
 
-            pendingCopies_.push_back({infoId, vRange, iRange, std::move(vertices), std::move(indices)});
-            markInfoDirty(infoId);
-            entityToInfoId_.emplace(entity, infoId);
-            return infoId;
+            // Track child LODs on LOD0 alloc record for atomic zero-leak cleanup!
+            for (uint32_t lvl = 1u; lvl < count; ++lvl) {
+                allocs_[baseId].childLodIds.push_back(ids[lvl]);
+            }
+            if (count > 1u || screenThresholds.w > 0.0f) {
+                ++activeLodChainCount_;
+            }
+
+            entityToInfoId_.emplace(entity, baseId);
+            return ids;
         }
 
         void setBlasAddress(GeometryInfoId infoId, uint64_t blasAddress) {
@@ -110,29 +130,54 @@ namespace Lynn::Core {
             return infoId < allocs_.size() && allocs_[infoId].alive;
         }
 
-        // Returns GeometryInfoId removed (or INVALID_INDEX if absent).
-        // Ranges are freed via DeferredDeletionQueue so in-flight RT/BLAS commands never alias freed memory.
-        GeometryInfoId removeGeometry(GeometryEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue) {
+        bool hasAnyLodChains() const { return activeLodChainCount_ > 0u; }
+
+        // Frees LOD0 and ALL child LOD1..LOD3 ranges atomically via DeferredDeletionQueue.
+        // Returns every GeometryInfoId removed so AccelerationStructurePackage destroys every BLAS!
+        std::vector<GeometryInfoId> removeGeometryAllLods(
+            GeometryEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue) {
+            std::vector<GeometryInfoId> removed;
             const auto it = entityToInfoId_.find(entity);
-            if (it == entityToInfoId_.end()) return INVALID_INDEX;
-            const GeometryInfoId infoId = it->second;
+            if (it == entityToInfoId_.end()) return removed;
+            const GeometryInfoId baseId = it->second;
             entityToInfoId_.erase(it);
 
-            std::erase_if(pendingCopies_, [infoId](const GeometryCopy& c) { return c.infoId == infoId; });
+            if (baseId < allocs_.size() && allocs_[baseId].alive) {
+                if ((infos_[baseId].lodCount > 1u || infos_[baseId].lodThresholds.w > 0.0f) &&
+                    activeLodChainCount_ > 0u) {
+                    --activeLodChainCount_;
+                }
+                std::vector<GeometryInfoId> allIds;
+                allIds.push_back(baseId);
+                for (GeometryInfoId cid : allocs_[baseId].childLodIds) {
+                    allIds.push_back(cid);
+                }
+                allocs_[baseId].childLodIds.clear();
 
-            if (infoId < allocs_.size() && allocs_[infoId].alive) {
-                const VertexRange vr = allocs_[infoId].vRange;
-                const IndexRange  ir = allocs_[infoId].iRange;
-                allocs_[infoId].alive = false;
-                infos_[infoId].blasAddress = 0u;
-                markInfoDirty(infoId);
-                deletionQueue.enqueue(frameIndex, [this, vr, ir, infoId]() {
-                    vertexBuffer_.free(vr);
-                    indexBuffer_.free(ir);
-                    infoBuffer_.free(infoId);
-                });
+                for (GeometryInfoId id : allIds) {
+                    if (id >= allocs_.size() || !allocs_[id].alive) continue;
+                    std::erase_if(pendingCopies_, [id](const GeometryCopy& c) { return c.infoId == id; });
+                    const VertexRange vr = allocs_[id].vRange;
+                    const IndexRange  ir = allocs_[id].iRange;
+                    allocs_[id].alive = false;
+                    infos_[id].blasAddress = 0u;
+                    infos_[id].lodCount = 0u;
+                    markInfoDirty(id);
+                    deletionQueue.enqueue(frameIndex, [this, vr, ir, id]() {
+                        vertexBuffer_.free(vr);
+                        indexBuffer_.free(ir);
+                        infoBuffer_.free(id);
+                    });
+                    removed.push_back(id);
+                }
             }
-            return infoId;
+            return removed;
+        }
+
+        // Backward-compatible wrapper returning base GeometryInfoId
+        GeometryInfoId removeGeometry(GeometryEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue) {
+            const auto removed = removeGeometryAllLods(entity, frameIndex, deletionQueue);
+            return removed.empty() ? INVALID_INDEX : removed.front();
         }
 
         void copy(uint32_t frameIndex, const Command& cmd) {
@@ -189,10 +234,57 @@ namespace Lynn::Core {
         const BufferGpuIndexed<GeometryInfo>& getGeometryInfoBuffer() const { return infoBuffer_; }
 
     private:
+        GeometryInfoId allocateSingleGeometry(
+            std::vector<Vertex::Mesh> vertices,
+            std::vector<uint32_t> indices,
+            uint32_t lodLevel) {
+            LYNN_ASSERT(!vertices.empty() && !indices.empty() && (indices.size() % 3 == 0),
+                "GeometryPackage", "allocateSingleGeometry", "Invalid vertex/index counts.");
+
+            const VertexRange vRange = vertexBuffer_.allocate(static_cast<uint32_t>(vertices.size()));
+            const IndexRange  iRange = indexBuffer_.allocate(static_cast<uint32_t>(indices.size()));
+            const GeometryInfoId infoId = infoBuffer_.allocate();
+
+            GeometryInfo info{};
+            info.vertexAddress = vertexBuffer_.address + static_cast<uint64_t>(vRange.offset) * sizeof(Vertex::Mesh);
+            info.indexAddress  = indexBuffer_.address  + static_cast<uint64_t>(iRange.offset) * sizeof(uint32_t);
+            info.blasAddress   = 0u;
+            info.vertexCount   = vRange.size;
+            info.indexCount    = iRange.size;
+            info.lodCount      = 1u;
+            info.lodGeometryIds[0] = infoId;
+            info.lodLevel      = lodLevel;
+
+            glm::vec3 minP = vertices.front().position;
+            glm::vec3 maxP = minP;
+            for (const auto& v : vertices) {
+                minP = glm::min(minP, v.position);
+                maxP = glm::max(maxP, v.position);
+            }
+            const glm::vec3 center = 0.5f * (minP + maxP);
+            float radius = 0.0f;
+            for (const auto& v : vertices) {
+                radius = std::max(radius, glm::distance(v.position, center));
+            }
+            info.boundingSphere = glm::vec4(center, radius);
+
+            if (infoId >= infos_.size()) {
+                infos_.resize(static_cast<size_t>(infoId) + 1);
+                allocs_.resize(static_cast<size_t>(infoId) + 1);
+            }
+            infos_[infoId] = info;
+            allocs_[infoId] = {vRange, iRange, true, {}};
+
+            pendingCopies_.push_back({infoId, vRange, iRange, std::move(vertices), std::move(indices)});
+            markInfoDirty(infoId);
+            return infoId;
+        }
+
         struct GeometryAlloc {
             VertexRange vRange{};
             IndexRange  iRange{};
             bool alive{false};
+            std::vector<GeometryInfoId> childLodIds;
         };
 
         struct GeometryCopy {
@@ -228,6 +320,7 @@ namespace Lynn::Core {
         std::vector<GeometryCopy> pendingCopies_;
         DirtyTracker<GeometryInfoId> dirtyInfos_{MAX_FRAMES_IN_FLIGHT};
         std::array<std::optional<StagingBatch>, MAX_FRAMES_IN_FLIGHT> frameStaging_;
+        uint32_t activeLodChainCount_{0u};
     };
 
 } // namespace Lynn::Core

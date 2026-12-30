@@ -34,11 +34,15 @@ namespace Lynn::Core {
         uint32_t samplesPerPixel{1u};
         uint32_t lightCount{0u};
         float    exposure{1.0f};
-        uint32_t flags{0u};
+        uint32_t flags{0u};           // bit0=enableRayCones
         uint32_t skyTextureId{INVALID_INDEX};
         uint32_t skyParamsPacked{0u}; // packHalf2x16(vec2(rotationRad, intensity))
+        float    lodTexBias{0.0f};    // Negative of RayTracingConfig::lodBias (sharper bias -> lower mip)
+        uint32_t lodDebugMode{0u};    // 0=Off, 1=GeometryLodColor, 2=RayConeMipLevel
+        uint32_t _pad0{0u};
+        uint32_t _pad1{0u};
     };
-    static_assert(sizeof(RtPushConstants) == 32);
+    static_assert(sizeof(RtPushConstants) == 48);
 
     // Optional inline SBT hit-group user data appended after each opaque driver handle
     struct SbtHitRecordData {
@@ -74,7 +78,8 @@ namespace Lynn::Core {
             const MeshPackage& meshes,
             const GeometryPackage& geometries,
             const LightPackage& lights,
-            const TexturePackage& textures);
+            const TexturePackage& textures,
+            const IBufferResource& meshLodRuntimeBuffer);
 
         MeshPipeId registerMeshPipe(MeshPipeEntity entity, const RayTracingMeshPipelineConfig& config);
         bool unregisterMeshPipe(MeshPipeEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue);

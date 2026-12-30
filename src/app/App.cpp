@@ -92,16 +92,18 @@ namespace Lynn {
     App& App::loadModel(const std::string& prefabName,
                         const std::string& modelPath,
                         const std::string& defaultPipeName,
-                        bool normalizeToUnitSize) {
-        Assets::loadModel(gameWorld_, prefabName, modelPath, defaultPipeName, normalizeToUnitSize);
+                        bool normalizeToUnitSize,
+                        bool autoGenerateLods) {
+        Assets::loadModel(gameWorld_, prefabName, modelPath, defaultPipeName, normalizeToUnitSize, autoGenerateLods);
         return *this;
     }
 
     App& App::registerModelGeometry(const std::string& geometryName,
                                     const std::string& modelPath,
                                     bool normalizeToUnitSize,
-                                    bool allowBlasUpdate) {
-        Assets::registerModelGeometry(gameWorld_, geometryName, modelPath, normalizeToUnitSize, allowBlasUpdate);
+                                    bool allowBlasUpdate,
+                                    bool autoGenerateLods) {
+        Assets::registerModelGeometry(gameWorld_, geometryName, modelPath, normalizeToUnitSize, allowBlasUpdate, autoGenerateLods);
         return *this;
     }
 

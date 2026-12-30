@@ -25,7 +25,8 @@ float hash21(vec2 p) {
 }
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
 
     float upMask = smoothstep(0.65, 0.92, abs(s.geomNormal.y));
@@ -65,7 +66,6 @@ void main() {
                   * (1.15 + 0.95 * waveCyan) * inlayMask;
 
     payload.radiance = direct + s.emission * (0.35 + 0.55 * waveCyan) + seamGlow + ringGlow;
-    payload.hitT     = gl_HitTEXT;
     payload.flags    = LYNN_PAYLOAD_DID_HIT;
 
     // Deep glossy volcanic-glass mirror reflection bounce (coherent clearcoat normal + ProcTex specular tint!)
@@ -80,6 +80,7 @@ void main() {
             payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
             payload.nextDir     = reflect(gl_WorldRayDirectionEXT, Nrefl);
             payload.attenuation = min(reflAtten, vec3(0.95));
+            lynnPropagateRayCone(payload, s, s.roughness * s.roughness * 0.12);
             payload.flags      |= LYNN_PAYLOAD_CONTINUE;
         }
     }

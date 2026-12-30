@@ -12,7 +12,8 @@ float dielectricFresnel(float cosTheta, float ior) {
 }
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 I = lynnSafeNormalize(gl_WorldRayDirectionEXT, vec3(0.0, 0.0, -1.0));
     vec3 V = -I;
     vec3 N = s.shadingNormal; // already oriented opposing I (into incident medium)
@@ -22,7 +23,6 @@ void main() {
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
     float F     = dielectricFresnel(NdotV, ior);
 
-    payload.hitT  = gl_HitTEXT;
     payload.flags = LYNN_PAYLOAD_DID_HIT;
 
     // Beer-Lambert absorption coefficient derived from crystal tint color
@@ -57,6 +57,7 @@ void main() {
                 payload.nextDir     = lynnSafeNormalize(T, I);
                 payload.attenuation = vec3(1.0 - F * 0.65) * mix(vec3(1.0), s.baseColor, 0.15);
             }
+            lynnPropagateRayCone(payload, s, 0.02);
             payload.flags |= LYNN_PAYLOAD_CONTINUE;
         }
     } else {
@@ -82,6 +83,7 @@ void main() {
                 payload.nextDir     = lynnSafeNormalize(T, I);
                 payload.attenuation = absorb * prismTint * clamp(1.0 - F * 0.35, 0.55, 0.98);
             }
+            lynnPropagateRayCone(payload, s, 0.02);
             payload.flags |= LYNN_PAYLOAD_CONTINUE;
         }
     }

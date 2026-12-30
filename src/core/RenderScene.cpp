@@ -53,9 +53,10 @@ namespace Lynn::Core {
         ScopedDescriptorPool scope(descriptorPool_.get());
         auto& p = *packages_;
 
-        // 1. Read back completed BLAS compaction size queries from MAX_FRAMES_IN_FLIGHT ago (zero stall)
+        // 1. Read back completed BLAS compaction size queries & zero-stall LOD telemetry from MAX_FRAMES_IN_FLIGHT ago
         const bool compactionChanged = p.accelStruct.processCompactionReadbacks(
             frameIndex, p.geometries, deletionQueue_);
+        p.accelStruct.processLodTelemetryReadback(frameIndex);
 
         // 2. Drain atomically transferred ECS commands (transferred at end of each ECS tick)
         auto reqs = bridge_->channel.drain(maxRequests);
@@ -108,7 +109,8 @@ namespace Lynn::Core {
                         glm::vec4(r.material.clearcoat, r.material.clearcoatRoughness, r.material.anisotropy, r.material.subsurface),
                         glm::vec4(r.material.uvScale.x, r.material.uvScale.y, r.material.detailUvScale, r.material.normalStrength));
 
-                    p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, r.flags, r.visibilityMask);
+                    p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, r.flags, r.visibilityMask,
+                                        r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale);
                 },
                 [&](const EcsRequest::DestroyMesh& r) {
                     p.meshes.destroyMesh(r.entity);
@@ -130,10 +132,19 @@ namespace Lynn::Core {
                         r.entity, std::move(r.vertices), std::move(r.indices));
                     p.accelStruct.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
                 },
+                [&](EcsRequest::RegisterMeshGeometryLod& r) {
+                    const auto ids = p.geometries.addGeometryLodChain(
+                        r.entity, std::move(r.lodLevels), r.screenThresholds);
+                    for (const GeometryInfoId id : ids) {
+                        p.accelStruct.onGeometryAdded(id, p.geometries, r.allowBlasUpdate);
+                    }
+                },
                 [&](const EcsRequest::UnregisterMeshGeometry& r) {
-                    const GeometryInfoId infoId = p.geometries.removeGeometry(r.entity, frameIndex, deletionQueue_);
-                    if (infoId != INVALID_INDEX) {
-                        p.accelStruct.onGeometryRemoved(infoId, frameIndex, deletionQueue_);
+                    const auto removedIds = p.geometries.removeGeometryAllLods(r.entity, frameIndex, deletionQueue_);
+                    for (const GeometryInfoId infoId : removedIds) {
+                        if (infoId != INVALID_INDEX) {
+                            p.accelStruct.onGeometryRemoved(infoId, frameIndex, deletionQueue_);
+                        }
                     }
                 },
                 [&](EcsRequest::RegisterTexture& r) {
@@ -190,6 +201,14 @@ namespace Lynn::Core {
             p.accelStruct.hasPendingBlasWork()) {
             p.accelStruct.markTlasDirty();
         }
+
+        // Camera-motion & LOD config check for GPU-driven BLAS LOD re-evaluation
+        const Camera& latestCam = p.camera.getLatestCamera();
+        p.accelStruct.checkCameraLodDirty(
+            glm::vec3(latestCam.camPos),
+            latestCam.camPos.w,
+            p.rtPipeline.getConfig(),
+            p.geometries.hasAnyLodChains());
 
         // 5. Batched unified RT pipeline + SBT rebuild (at most once per frame)
         p.rtPipeline.rebuildIfDirty(frameIndex, deletionQueue_);
@@ -270,8 +289,15 @@ namespace Lynn::Core {
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 2u,
             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
 
-        // Stage 4 & 5: Compute TLAS Instance Builder -> Double-buffered TLAS Build
-        p.accelStruct.recordTlasBuild(frameIndex, p.meshes.getMeshHighWater(), cmd);
+        // Stage 4 & 5: Compute TLAS Instance & LOD Builder -> Double-buffered TLAS Build
+        const Camera& latestCam = p.camera.getLatestCamera();
+        p.accelStruct.recordTlasBuild(
+            frameIndex,
+            p.meshes.getMeshHighWater(),
+            glm::vec3(latestCam.camPos),
+            latestCam.camPos.w,
+            p.rtPipeline.getConfig(),
+            cmd);
 
         // Barrier 4: TLAS Build -> Ray Tracing Shaders
         recordMemoryBarrier2(cmd.vkCommandBuffer,
@@ -308,6 +334,17 @@ namespace Lynn::Core {
         // Update binding 1 (HDR storage image view) across all frames (vkDeviceWaitIdle already ran)
         p.rtPipeline.updateDescriptorSetWrites();
         descriptorDirtyFrames_ = 0u;
+    }
+
+    std::string RenderScene::getProfilerSummary() const {
+        std::string s = profiler_.formatSummary();
+        if (packages_ && packages_->geometries.hasAnyLodChains()) {
+            const std::string lodStr = packages_->accelStruct.formatLodSummary();
+            if (!lodStr.empty()) {
+                s += " | " + lodStr;
+            }
+        }
+        return s;
     }
 
 } // namespace Lynn::Core

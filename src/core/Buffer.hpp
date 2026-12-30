@@ -311,6 +311,32 @@ namespace Lynn::Core {
         std::vector<Buffer<T>> buffers_;
     };
 
+    // Per-frame host-visible mapped storage buffer (for zero-stall GPU->CPU atomic telemetry readback!)
+    template<typename T>
+    class BufferHostGpu final : public IBufferResource {
+    public:
+        explicit BufferHostGpu(uint32_t count, VkBufferUsageFlags usage,
+                               VkDeviceSize minAlignment = 0u)
+            : buffers_(makeHost(count, usage, minAlignment, std::make_index_sequence<MAX_FRAMES_IN_FLIGHT>{})) {}
+
+        VkBuffer getVkBuffer(uint32_t frameIndex) const override {
+            return buffers_[frameIndex % MAX_FRAMES_IN_FLIGHT].vkBuffer;
+        }
+        VkBufferUsageFlags getVkBufferUsage() const override { return buffers_[0].usage; }
+        T* data(uint32_t frameIndex) { return buffers_[frameIndex % MAX_FRAMES_IN_FLIGHT].pMemory; }
+        const T* data(uint32_t frameIndex) const { return buffers_[frameIndex % MAX_FRAMES_IN_FLIGHT].pMemory; }
+        uint32_t getSize() const { return buffers_[0].size; }
+
+    private:
+        template<size_t... I>
+        static std::array<BufferInterface<T>, MAX_FRAMES_IN_FLIGHT> makeHost(
+            uint32_t n, VkBufferUsageFlags u, VkDeviceSize align, std::index_sequence<I...>) {
+            return {{(static_cast<void>(I), BufferInterface<T>(n, u, align))...}};
+        }
+
+        std::array<BufferInterface<T>, MAX_FRAMES_IN_FLIGHT> buffers_;
+    };
+
     template<typename T>
     class BufferGpuIndexed final : public IBufferResource {
     public:

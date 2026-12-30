@@ -50,8 +50,9 @@ namespace Lynn::Core {
             return completedBarrierToken_.load(std::memory_order_acquire);
         }
 
-        std::string getProfilerSummary() const { return profiler_.formatSummary(); }
+        std::string getProfilerSummary() const;
         GpuProfiler::TimingsMs getGpuTimings() const { return profiler_.getTimings(); }
+        LodStats getLodStats() const { return packages_ ? packages_->accelStruct.getLodStats() : LodStats{}; }
 
     private:
         struct Packages {
@@ -79,7 +80,8 @@ namespace Lynn::Core {
                 rtPipeline.buildDescriptorSet(
                     accelStruct.getTlasArray(),
                     postProcess.getHdrImageView(),
-                    camera, transforms, meshes, geometries, lights, textures);
+                    camera, transforms, meshes, geometries, lights, textures,
+                    accelStruct.getMeshLodRuntimeBuffer());
             }
         };
 

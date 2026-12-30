@@ -22,19 +22,24 @@ const uint LYNN_MESH_STATIC         = 1u << 1;
 const uint LYNN_MESH_ALPHA_TESTED   = 1u << 2;
 const uint LYNN_MESH_TWO_SIDED      = 1u << 3;
 
+// Semantic 8-bit TLAS visibility mask bits (matches C++ Lynn::Core::MASK_*)
+const uint LYNN_VIS_PRIMARY         = 0x01u;
+const uint LYNN_VIS_REFLECTION      = 0x02u;
+const uint LYNN_VIS_SHADOW          = 0x04u;
+
 const float LYNN_PI                 = 3.14159265359;
 const float LYNN_TWO_PI             = 6.28318530718;
 
-// ---- Standardized 64-byte RayPayload ABI (matches C++ RayPayloadAbi) ----
+// ---- Standardized 64-byte RayPayload ABI (matches C++ RayPayloadAbi, zero growth!) ----
 struct RayPayload {
-    vec3  radiance;     // offset 0
-    float hitT;         // offset 12
-    vec3  nextOrigin;   // offset 16
-    uint  flags;        // offset 28
-    vec3  nextDir;      // offset 32
-    uint  rngState;     // offset 44
-    vec3  attenuation;  // offset 48
-    uint  bounceDepth;  // offset 60 -> total 64 B
+    vec3  radiance;      // offset 0
+    uint  rayConePacked; // offset 12: packHalf2x16(vec2(coneWidth, coneSpread))
+    vec3  nextOrigin;    // offset 16
+    uint  flags;         // offset 28
+    vec3  nextDir;       // offset 32
+    uint  rngState;      // offset 44
+    vec3  attenuation;   // offset 48
+    uint  bounceDepth;   // offset 60 -> total 64 B
 };
 
 // ---- GPU Structs matching C++ static_assert layouts (scalar) ----
@@ -55,17 +60,19 @@ layout(buffer_reference, scalar) readonly buffer IndexBufferRef {
 };
 
 struct GeometryInfo {
-    vec4     boundingSphere;
-    uint64_t vertexAddress;
-    uint64_t indexAddress;
-    uint64_t blasAddress;
-    uint     vertexCount;
-    uint     indexCount;
-    uint     flags;
-    uint     _pad0;
-    uint     _pad1;
-    uint     _pad2;
-}; // 64 B
+    vec4     boundingSphere; // offset  0: xyz=local center, w=local radius
+    uint64_t vertexAddress;  // offset 16
+    uint64_t indexAddress;   // offset 24
+    uint64_t blasAddress;    // offset 32
+    uint     vertexCount;    // offset 40
+    uint     indexCount;     // offset 44
+    uint     flags;          // offset 48
+    uint     lodCount;       // offset 52: 1..4
+    uvec4    lodGeometryIds; // offset 56: [0..3]
+    vec4     lodThresholds;  // offset 72: x=0->1, y=1->2, z=2->3, w=cull
+    uint     lodLevel;       // offset 88: 0..3
+    uint     _pad0;          // offset 92
+}; // 96 B (matches C++ Lynn::Core::GeometryInfo)
 
 struct Transform {
     mat4 model;
@@ -92,13 +99,22 @@ struct Mesh {
     Material material;
     uint     transformId;      // offset 144
     uint     pipeId;           // offset 148
-    uint     geometryInfoId;   // offset 152
+    uint     geometryInfoId;   // offset 152 (canonical LOD0 GeometryInfoId)
     uint     valid;            // offset 156
     uint     localTransformId; // offset 160
     uint     flags;            // offset 164
     uint     visibilityMask;   // offset 168
-    uint     _pad0;            // offset 172
-}; // 176 B (matches C++ Lynn::Core::Mesh)
+    uint     lodClampAndFlags; // offset 172
+    float    lodBias;          // offset 176
+    float    cullScreenRadius; // offset 180
+    float    shadowCullScale;  // offset 184
+    float    _lodPad;          // offset 188
+}; // 192 B (matches C++ Lynn::Core::Mesh)
+
+struct MeshLodRuntime {
+    uint activeGeometryInfoId; // Selected LOD GeometryInfoId matching current frame's TLAS BLAS
+    uint packedState;          // bits[0..1]=lod, bits[2..3]=cullTier, bit4=init
+}; // 8 B
 
 struct Light {
     vec4 colorIntensity; // rgb=color, a=intensity
@@ -149,15 +165,23 @@ layout(set = 0, binding = 6, scalar) readonly buffer LightBuffer {
 
 layout(set = 0, binding = 7) uniform sampler2D uTextures[];
 
+layout(set = 0, binding = 8, scalar) readonly buffer MeshLodRuntimeBuffer {
+    MeshLodRuntime entries[];
+} uMeshLodRuntime;
+
 layout(push_constant) uniform RtPushConstants {
     uint  frameIndex;
     uint  maxBounces;
     uint  samplesPerPixel;
     uint  lightCount;
     float exposure;
-    uint  flags;
+    uint  flags;           // bit0=enableRayCones
     uint  skyTextureId;
     uint  skyParamsPacked; // unpackHalf2x16 -> (rotationRad, intensity)
+    float lodTexBias;      // texture mip bias (-RayTracingConfig.lodBias)
+    uint  lodDebugMode;    // 0=Off, 1=GeometryLodColor, 2=RayConeMipLevel
+    uint  _pad0;
+    uint  _pad1;
 } pc;
 
 // ---- PCG Hash RNG ----
@@ -202,14 +226,28 @@ vec3 lynnOffsetRayOrigin(vec3 p, vec3 n) {
         abs(p.z) < origin ? p.z + floatScale * n.z : p_i.z);
 }
 
-// ---- Bindless Texture & HDR Equirectangular Sky Helpers ----
+// ---- Bindless Texture, 16x Anisotropic Ray-Cone Grad & HDR Equirectangular Sky Helpers ----
 vec4 lynnSampleTextureLod(uint texId, vec2 uv, float lod, vec4 fallbackColor) {
     if (texId == LYNN_INVALID_INDEX) return fallbackColor;
     return textureLod(uTextures[nonuniformEXT(texId)], uv, lod);
 }
 
+vec4 lynnSampleTextureGrad(uint texId, vec2 uv, vec2 ddx, vec2 ddy, float fallbackLod, bool useGrad, vec4 fallbackColor) {
+    if (texId == LYNN_INVALID_INDEX) return fallbackColor;
+    if (useGrad) {
+        return textureGrad(uTextures[nonuniformEXT(texId)], uv, ddx, ddy);
+    }
+    return textureLod(uTextures[nonuniformEXT(texId)], uv, fallbackLod);
+}
+
 vec4 lynnSampleTexture(uint texId, vec2 uv, vec4 fallbackColor) {
     return lynnSampleTextureLod(texId, uv, 0.0, fallbackColor);
+}
+
+// Lock-step active GeometryInfoId lookup matching the exact BLAS intersected in this frame's TLAS!
+uint lynnResolveActiveGeometryId(uint meshId) {
+    uint activeId = uMeshLodRuntime.entries[meshId].activeGeometryInfoId;
+    return (activeId != LYNN_INVALID_INDEX) ? activeId : uMeshes.meshes[meshId].geometryInfoId;
 }
 
 // Reoriented Normal Mapping (RNM) in tangent space
@@ -237,7 +275,7 @@ vec3 lynnSampleSkyTexture(vec3 worldDir) {
     return lynnSampleSkyTexture(worldDir, 0.0);
 }
 
-// ---- Inline Shadow Ray Query (handles both opaque and alpha-tested meshes cleanly) ----
+// ---- Inline Shadow Ray Query (handles both opaque and alpha-tested meshes cleanly, using active LOD!) ----
 float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
     if (!lynnIsValidRay(origin, dir) || !(maxDist > 0.001) || isinf(maxDist)) return 1.0;
     rayQueryEXT rq;
@@ -245,7 +283,7 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
         rq,
         uTlas,
         gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT,
-        0xFFu,
+        LYNN_VIS_SHADOW,
         origin,
         0.0005,
         dir,
@@ -259,10 +297,9 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
                 continue;
             }
             if ((mFlags & LYNN_MESH_ALPHA_TESTED) != 0u) {
-                uint geoId = uMeshes.meshes[meshId].geometryInfoId;
-                GeometryInfo geo = uGeometries.infos[geoId];
-                VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
-                IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
+                uint geoId = lynnResolveActiveGeometryId(meshId);
+                VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
+                IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
                 uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
                 uint i0 = iBuf.indices[prim * 3u + 0u];
                 uint i1 = iBuf.indices[prim * 3u + 1u];
@@ -287,7 +324,7 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
     return (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
 }
 
-// ---- Compact AAA Hit Surface Extraction (no embedded 176B Mesh -> zero Turing register spill!) ----
+// ---- Compact AAA Hit Surface Extraction (no embedded 192B Mesh -> zero Turing register spill!) ----
 struct HitSurface {
     vec3     worldPos;
     vec3     geomNormal;
@@ -312,19 +349,27 @@ struct HitSurface {
     float    height;
     vec3     emission;
     vec3     ambient;
+    uint     rayConeHitPacked; // packHalf2x16(vec2(hitConeWidth, coneSpread)) -> 1 live register!
+    float    computedMipLod;
+    uint     lodLevel;
     bool     frontFace;
 };
 
 #if defined(LYNN_STAGE_CLOSEST_HIT)
-HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
+HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth, uint rayConePacked) {
     HitSurface s;
     uint meshId = uint(gl_InstanceCustomIndexEXT);
     Material mat = uMeshes.meshes[meshId].material;
-    uint geoId   = uMeshes.meshes[meshId].geometryInfoId;
-    GeometryInfo geo = uGeometries.infos[geoId];
 
-    VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
-    IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
+    MeshLodRuntime lodRt = uMeshLodRuntime.entries[meshId];
+    uint geoId = (lodRt.activeGeometryInfoId != LYNN_INVALID_INDEX)
+                 ? lodRt.activeGeometryInfoId
+                 : uMeshes.meshes[meshId].geometryInfoId;
+    s.lodLevel = lodRt.packedState & 0x3u;
+
+    // Direct 16-byte BDA fetch (avoids copying the 96-byte GeometryInfo struct into registers!)
+    VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
+    IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
 
     uint prim = uint(gl_PrimitiveID);
     uint i0 = iBuf.indices[prim * 3u + 0u];
@@ -348,20 +393,16 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     s.worldPos       = vec3(gl_ObjectToWorldEXT * vec4(localPos, 1.0));
     s.ambient        = mat.ambient.rgb;
 
-    // Distance & bounce-adaptive mip LOD: crisp mip 0 on close primary hits, L1-cache-hot mips on far/secondary hits!
-    float texLod = float(bounceDepth) * 1.65 + clamp(log2(max(gl_HitTEXT * 0.075, 1.0)), 0.0, 4.0);
-    bool fullDetail     = (bounceDepth == 0u);
-    bool secondaryMaps  = (bounceDepth <= 1u);
-
-    // Geometric triangle normal in world space
+    // Geometric triangle normal & world-space triangle area for Ray-Cone Texture LOD (Ray Tracing Gems Ch. 20)
     vec3 e1 = v1.position - v0.position;
     vec3 e2 = v2.position - v0.position;
     vec3 localGeoN = lynnSafeNormalize(cross(e1, e2), localNorm);
 
-    mat3 normalMat = transpose(mat3(gl_WorldToObjectEXT));
+    mat3 objToWorld3 = mat3(gl_ObjectToWorldEXT);
+    mat3 normalMat   = transpose(mat3(gl_WorldToObjectEXT));
     vec3 Ngeo = lynnSafeNormalize(normalMat * localGeoN, vec3(0.0, 1.0, 0.0));
     vec3 N    = lynnSafeNormalize(normalMat * localNorm, Ngeo);
-    vec3 T    = lynnSafeNormalize(mat3(gl_ObjectToWorldEXT) * localTan, vec3(1.0, 0.0, 0.0));
+    vec3 T    = lynnSafeNormalize(objToWorld3 * localTan, vec3(1.0, 0.0, 0.0));
     T = lynnSafeNormalize(T - N * dot(N, T),
         (abs(N.y) < 0.99) ? normalize(cross(vec3(0.0, 1.0, 0.0), N)) : normalize(cross(vec3(1.0, 0.0, 0.0), N)));
     vec3 B    = cross(N, T) * tanSign;
@@ -374,21 +415,104 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     }
     s.geomNormal = Ngeo;
 
-    // Slot 1: Tangent-space Normal map + Slot 7: High-frequency Detail Normal (RNM blend on primary hits)
+    // True 16x Anisotropic Ray-Cone UV Gradients (Ray Tracing Gems II Ch. 7 — ZERO textureSize waterfalls!)
+    vec2  coneIn       = unpackHalf2x16(rayConePacked);
+    float hitConeW     = min(max(coneIn.x + coneIn.y * gl_HitTEXT, 1e-5), 65000.0);
+    s.rayConeHitPacked = packHalf2x16(vec2(hitConeW, coneIn.y));
+
+    bool  useRayCones  = ((pc.flags & 1u) != 0u) && (coneIn.y > 1e-7);
+    vec2  dUVdx        = vec2(0.0);
+    vec2  dUVdy        = vec2(0.0);
+    float sampleLod    = clamp(float(bounceDepth) * 1.65 + clamp(log2(max(gl_HitTEXT * 0.075, 1.0)), 0.0, 4.0) + pc.lodTexBias, 0.0, 10.0);
+
+    if (useRayCones) {
+        vec3  we1     = objToWorld3 * e1;
+        vec3  we2     = objToWorld3 * e2;
+        vec3  triNraw = cross(we1, we2);
+        float area2Sq = dot(triNraw, triNraw);
+        if (area2Sq > 1e-12) {
+            float invArea2 = 1.0 / area2Sq;
+            vec3  g1       = cross(we2, triNraw) * invArea2;
+            vec3  g2       = cross(triNraw, we1) * invArea2;
+
+            vec3  D        = gl_WorldRayDirectionEXT;
+            vec3  tMajor   = D - s.geomNormal * dot(D, s.geomNormal);
+            float tLen2    = dot(tMajor, tMajor);
+            tMajor = (tLen2 > 1e-6) ? (tMajor * inversesqrt(tLen2)) : T;
+            vec3  tMinor   = lynnSafeNormalize(cross(s.geomNormal, tMajor), B);
+
+            // Standard AAA -0.75 Nyquist sharpness bias + user lodTexBias; project ray-cone ellipse onto triangle plane
+            float coneSpan = hitConeW * exp2(pc.lodTexBias - 0.75);
+            float cosHit   = max(abs(dot(s.geomNormal, D)), 0.08);
+            vec3  aMinor   = tMinor * coneSpan;
+            vec3  aMajor   = tMajor * min(coneSpan / cosHit, coneSpan * 12.0);
+
+            vec2 duv1 = (v1.texCoord - v0.texCoord) * mat.uvDetailParams.xy;
+            vec2 duv2 = (v2.texCoord - v0.texCoord) * mat.uvDetailParams.xy;
+
+            dUVdx = dot(aMinor, g1) * duv1 + dot(aMinor, g2) * duv2;
+            dUVdy = dot(aMajor, g1) * duv1 + dot(aMajor, g2) * duv2;
+
+            // Exact Vulkan 1.3 16x anisotropic effective mip estimate (for Shading LOD & Ray-Cone Mip Heatmap)
+            float lenX   = length(dUVdx);
+            float lenY   = length(dUVdy);
+            float effLen = max(min(lenX, lenY), max(lenX, lenY) * (1.0 / 16.0));
+            sampleLod    = clamp(log2(max(effLen * 512.0, 1.0)), 0.0, 10.0);
+        } else {
+            sampleLod = 0.0;
+        }
+    }
+    s.computedMipLod = sampleLod;
+
+    // Fast short-circuit for live debug heatmaps (skips all 8 texture fetches when inspecting LODs!)
+    if (pc.lodDebugMode != 0u) {
+        s.shadingNormal = N;
+        s.worldTangent = T;
+        s.worldBitangent = B;
+        s.baseColor = vec3(1.0);
+        s.alpha = 1.0;
+        s.roughness = 0.5;
+        s.metallic = 0.0;
+        s.ao = 1.0;
+        s.cavity = 1.0;
+        s.ior = 1.5;
+        s.reflectivity = 0.0;
+        s.specularColor = vec3(1.0);
+        s.specularLevel = 0.5;
+        s.anisotropy = 0.0;
+        s.clearcoat = 0.0;
+        s.clearcoatRoughness = 0.1;
+        s.subsurface = 0.0;
+        s.height = 0.5;
+        s.emission = vec3(0.0);
+        return s;
+    }
+
+    bool fullDetail    = (bounceDepth == 0u);
+    bool secondaryMaps = (bounceDepth <= 1u);
+    // Use 16x hardware anisotropic textureGrad on primary visible surfaces, fast Ray-Cone textureLod on bounces!
+    bool useAnisoGrad  = useRayCones && fullDetail;
+
+    // Slot 1: Tangent-space Normal map (sharpened gradients prevent box-filtered mips from flattening micro-facet glints!)
     vec3 tsNormal = vec3(0.0, 0.0, 1.0);
     bool perturbedNormal = false;
     float normalStr = max(mat.uvDetailParams.w, 0.0);
-    if (secondaryMaps && mat.texIds0.y != LYNN_INVALID_INDEX && normalStr > 0.001) {
-        vec3 mapN = lynnSampleTextureLod(mat.texIds0.y, s.uv, texLod, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
+    if (secondaryMaps && mat.texIds0.y != LYNN_INVALID_INDEX && normalStr > 0.001 && (fullDetail || !useRayCones || sampleLod < 5.5)) {
+        float normLod = max(sampleLod - 1.35, 0.0);
+        vec3 mapN = lynnSampleTextureGrad(mat.texIds0.y, s.uv, dUVdx * 0.40, dUVdy * 0.40, normLod, useAnisoGrad, vec4(0.5, 0.5, 1.0, 1.0)).xyz * 2.0 - 1.0;
         tsNormal = lynnSafeNormalize(vec3(mapN.xy * normalStr, max(mapN.z, 0.05)), vec3(0.0, 0.0, 1.0));
         perturbedNormal = true;
     }
 
+    // Slot 7: High-frequency Detail micro-facet Normal & Roughness sparkle (unscaled by detScale so specular glints stay vivid!)
     float detailRoughDelta = 0.0;
-    if (fullDetail && mat.texIds1.w != LYNN_INVALID_INDEX) {
-        vec2 detUv = s.uv * max(mat.uvDetailParams.z, 0.25);
-        vec4 detTex = lynnSampleTextureLod(mat.texIds1.w, detUv, texLod, vec4(0.5, 0.5, 0.0, 0.5));
-        float detMask = detTex.b;
+    if (fullDetail && mat.texIds1.w != LYNN_INVALID_INDEX && (!useRayCones || sampleLod < 5.2)) {
+        float detScale = max(mat.uvDetailParams.z, 0.25);
+        vec2 detUv = s.uv * detScale;
+        float detFade = useRayCones ? (1.0 - smoothstep(3.4, 5.2, sampleLod)) : 1.0;
+        float detLod = max(sampleLod - 1.5, 0.0);
+        vec4 detTex = lynnSampleTextureGrad(mat.texIds1.w, detUv, dUVdx * 0.35, dUVdy * 0.35, detLod, useAnisoGrad, vec4(0.5, 0.5, 0.0, 0.5));
+        float detMask = detTex.b * detFade;
         if (detMask > 0.005) {
             vec2 dxy = (detTex.rg * 2.0 - 1.0) * detMask;
             float dz = sqrt(max(1.0 - dot(dxy, dxy), 0.02));
@@ -412,8 +536,8 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     vec3 wB = lynnSafeNormalize(cross(N, wT) * tanSign, cross(N, wT));
 
     s.anisotropy = clamp(mat.coatAnisoSubsurf.z, -0.95, 0.95);
-    if (fullDetail && mat.texIds1.x != LYNN_INVALID_INDEX) {
-        vec4 anisoTex = lynnSampleTextureLod(mat.texIds1.x, s.uv, texLod, vec4(1.0, 0.5, 1.0, 1.0));
+    if (fullDetail && mat.texIds1.x != LYNN_INVALID_INDEX && (!useRayCones || sampleLod < 4.5)) {
+        vec4 anisoTex = lynnSampleTextureGrad(mat.texIds1.x, s.uv, dUVdx, dUVdy, sampleLod, useAnisoGrad, vec4(1.0, 0.5, 1.0, 1.0));
         vec2 flow = anisoTex.rg * 2.0 - 1.0;
         float fLen = length(flow);
         if (fLen > 0.05) {
@@ -430,8 +554,8 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     s.worldTangent   = wT;
     s.worldBitangent = wB;
 
-    // Slot 0: Base Color & Alpha
-    vec4 albedoTex = lynnSampleTextureLod(mat.texIds0.x, s.uv, texLod, vec4(1.0));
+    // Slot 0: Base Color & Alpha (16x hardware anisotropic filtering on primary hits!)
+    vec4 albedoTex = lynnSampleTextureGrad(mat.texIds0.x, s.uv, dUVdx, dUVdy, sampleLod, useAnisoGrad, vec4(1.0));
     vec4 combinedAlbedo = mat.albedo * albedoTex * vertexColor;
     s.baseColor = combinedAlbedo.rgb;
     s.alpha     = combinedAlbedo.a;
@@ -442,7 +566,7 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     float metalSample = 1.0;
     float cavSample   = 1.0;
     if (mat.texIds0.z != LYNN_INVALID_INDEX) {
-        vec4 ormTex = lynnSampleTextureLod(mat.texIds0.z, s.uv, texLod, vec4(1.0));
+        vec4 ormTex = lynnSampleTextureGrad(mat.texIds0.z, s.uv, dUVdx * 0.65, dUVdy * 0.65, max(sampleLod - 0.6, 0.0), useAnisoGrad, vec4(1.0));
         aoSample    = ormTex.r;
         roughSample = ormTex.g;
         metalSample = ormTex.b;
@@ -457,11 +581,11 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     s.ior          = max(1.0, mat.pbrParams.z);
     s.reflectivity = clamp(mat.pbrParams.w, 0.0, 1.0);
 
-    // Slot 3: Specular Color Tint + Dielectric Level (primary hits)
+    // Slot 3: Specular Color Tint + Dielectric Level (primary hits within Shading LOD range)
     s.specularColor = mat.specularColor.rgb;
     s.specularLevel = clamp(mat.specularColor.a, 0.0, 2.0);
-    if (fullDetail && mat.texIds0.w != LYNN_INVALID_INDEX) {
-        vec4 specTex    = lynnSampleTextureLod(mat.texIds0.w, s.uv, texLod, vec4(1.0));
+    if (fullDetail && mat.texIds0.w != LYNN_INVALID_INDEX && (!useRayCones || sampleLod < 5.0)) {
+        vec4 specTex    = lynnSampleTextureGrad(mat.texIds0.w, s.uv, dUVdx, dUVdy, sampleLod, useAnisoGrad, vec4(1.0));
         s.specularColor *= specTex.rgb;
         s.specularLevel  = clamp(mat.specularColor.a * specTex.a * 2.0, 0.0, 2.0);
     }
@@ -471,8 +595,8 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     s.clearcoat          = clamp(mat.coatAnisoSubsurf.x, 0.0, 1.0);
     s.clearcoatRoughness = clamp(mat.coatAnisoSubsurf.y, 0.04, 1.0);
     s.subsurface         = clamp(mat.coatAnisoSubsurf.w, 0.0, 1.0);
-    if (secondaryMaps && mat.texIds1.y != LYNN_INVALID_INDEX) {
-        vec4 surfTex = lynnSampleTextureLod(mat.texIds1.y, s.uv, texLod, vec4(0.5, 1.0, 1.0, 1.0));
+    if (secondaryMaps && mat.texIds1.y != LYNN_INVALID_INDEX && (!useRayCones || sampleLod < 5.0)) {
+        vec4 surfTex = lynnSampleTextureGrad(mat.texIds1.y, s.uv, dUVdx, dUVdy, sampleLod, useAnisoGrad, vec4(0.5, 1.0, 1.0, 1.0));
         s.height             = surfTex.r;
         s.clearcoat          = clamp((s.clearcoat > 0.001 ? s.clearcoat : 1.0) * surfTex.g, 0.0, 1.0);
         s.clearcoatRoughness = clamp(max(s.clearcoatRoughness, 0.04) * max(surfTex.b, 0.15), 0.04, 1.0);
@@ -481,7 +605,7 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
 
     // Slot 6: Emission (sRGB or FP16 HDR)
     if (mat.texIds1.z != LYNN_INVALID_INDEX) {
-        vec3 emTex = lynnSampleTextureLod(mat.texIds1.z, s.uv, texLod, vec4(0.0)).rgb;
+        vec3 emTex = lynnSampleTextureGrad(mat.texIds1.z, s.uv, dUVdx, dUVdy, sampleLod, useAnisoGrad, vec4(0.0)).rgb;
         vec3 emTint = (max(mat.emission.r, max(mat.emission.g, mat.emission.b)) > 0.001)
             ? mat.emission.rgb : vec3(1.0);
         s.emission = emTint * max(mat.emission.a, 0.0) * emTex;
@@ -492,8 +616,46 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
     return s;
 }
 
+HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth) {
+    return lynnFetchHitSurface(attribs, bounceDepth, 0u);
+}
+
 HitSurface lynnFetchHitSurface(vec2 attribs) {
-    return lynnFetchHitSurface(attribs, 0u);
+    return lynnFetchHitSurface(attribs, 0u, 0u);
+}
+
+// Propagates ray cone width & widens spread proportionally to surface roughness for next bounce!
+void lynnPropagateRayCone(inout RayPayload payload, HitSurface s, float spreadAdd) {
+    vec2 c = unpackHalf2x16(s.rayConeHitPacked);
+    payload.rayConePacked = packHalf2x16(vec2(min(c.x, 65000.0), min(c.y + max(spreadAdd, 0.0), 1.5)));
+}
+
+// Live Visual Debug Heatmap Overlay (returns true to short-circuit shading cleanly on debug views)
+bool lynnApplyLodDebug(inout RayPayload payload, HitSurface s) {
+    if (pc.lodDebugMode == 0u) return false;
+    vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
+    float shade = 0.28 + 0.72 * max(dot(s.geomNormal, normalize(vec3(0.45, 0.78, 0.42))), 0.0);
+    float rim   = 0.15 * pow(1.0 - max(dot(s.geomNormal, V), 0.0), 3.0);
+
+    vec3 dbgColor = vec3(0.5);
+    if (pc.lodDebugMode == 1u) {
+        // Geometry / BLAS LOD Heatmap: LOD0=Emerald Green, LOD1=Yellow, LOD2=Orange, LOD3=Crimson Red
+        if (s.lodLevel == 0u)      dbgColor = vec3(0.10, 0.92, 0.30);
+        else if (s.lodLevel == 1u) dbgColor = vec3(0.98, 0.88, 0.12);
+        else if (s.lodLevel == 2u) dbgColor = vec3(1.00, 0.45, 0.06);
+        else                       dbgColor = vec3(0.96, 0.12, 0.16);
+    } else {
+        // Ray-Cone Mip Level Heatmap: Mip0=Blue -> Mip1.5=Cyan -> Mip3=Green -> Mip4.5=Yellow -> Mip6+=Red
+        float t = clamp(s.computedMipLod / 6.0, 0.0, 1.0);
+        if (t < 0.25)      dbgColor = mix(vec3(0.08, 0.28, 1.00), vec3(0.05, 0.88, 0.95), t * 4.0);
+        else if (t < 0.50) dbgColor = mix(vec3(0.05, 0.88, 0.95), vec3(0.14, 0.92, 0.26), (t - 0.25) * 4.0);
+        else if (t < 0.75) dbgColor = mix(vec3(0.14, 0.92, 0.26), vec3(1.00, 0.88, 0.10), (t - 0.50) * 4.0);
+        else               dbgColor = mix(vec3(1.00, 0.88, 0.10), vec3(1.00, 0.14, 0.12), (t - 0.75) * 4.0);
+    }
+
+    payload.radiance = dbgColor * shade + vec3(rim);
+    payload.flags    = LYNN_PAYLOAD_DID_HIT; // Stop bounce recursion so primary heatmap stays razor-clear!
+    return true;
 }
 #endif
 

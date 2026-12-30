@@ -7,6 +7,7 @@
 #include "component/Mesh.hpp"
 #include "component/Material.hpp"
 #include "component/Transform.hpp"
+#include "shape/MeshSimplifier.hpp"
 #include "flecs.h"
 
 #include <assimp/Importer.hpp>
@@ -199,16 +200,43 @@ namespace Lynn::Assets {
 
     } // namespace Detail
 
+    // Convenience helper: registers a Shape::MeshLodChain (analytic or QEM-generated) under one Flecs entity!
+    inline flecs::entity registerMeshLodChain(
+        flecs::world& world,
+        const std::string& name,
+        Shape::MeshLodChain&& chain,
+        bool allowBlasUpdate = false) {
+        std::vector<std::pair<std::vector<Vertex::Mesh>, std::vector<uint32_t>>> levels;
+        levels.reserve(chain.levels.size());
+        for (auto& lvl : chain.levels) {
+            if (!lvl.vertices.empty() && !lvl.indices.empty()) {
+                levels.emplace_back(std::move(lvl.vertices), std::move(lvl.indices));
+            }
+        }
+        return registerMeshGeometryLod(world, name, std::move(levels), chain.screenThresholds, allowBlasUpdate);
+    }
+
+    // One-liner: auto-generates LOD0..LOD3 via built-in QEM simplifier from ANY arbitrary MeshData!
+    inline flecs::entity registerMeshGeometryAutoLod(
+        flecs::world& world,
+        const std::string& name,
+        const Shape::MeshData& lod0,
+        const Shape::LodChainConfig& cfg = {},
+        bool allowBlasUpdate = false) {
+        return registerMeshLodChain(world, name, Shape::generateLodChain(lod0, cfg), allowBlasUpdate);
+    }
+
     // Single-Geometry Substitution API:
     // Flattens all meshes of an Assimp file (.obj / .gltf / .glb / .fbx) into one named geometry entity
-    // (optionally normalizing it to fit within a unit-radius sphere centered at the origin) so you can drop
-    // it straight into Hello World Example 1 by replacing `world.lookup("Mesh::Cube")`!
+    // (optionally normalizing it and auto-generating QEM LOD0..LOD3 chains!).
     inline flecs::entity registerModelGeometry(
         flecs::world& world,
         const std::string& geometryName,
         const std::string& modelPath,
         bool normalizeToUnitSize = false,
-        bool allowBlasUpdate = false) {
+        bool allowBlasUpdate = false,
+        bool autoGenerateLods = false,
+        const Shape::LodChainConfig& lodCfg = {}) {
         Assimp::Importer importer;
         const aiScene* scene = importer.ReadFile(modelPath, Detail::defaultAssimpFlags());
         LYNN_ASSERT(scene != nullptr && (scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE) == 0u && scene->mRootNode != nullptr,
@@ -252,19 +280,24 @@ namespace Lynn::Assets {
             }
         }
 
+        if (autoGenerateLods) {
+            return registerMeshGeometryAutoLod(
+                world, geometryName, Shape::MeshData{std::move(allVertices), std::move(allIndices)}, lodCfg, allowBlasUpdate);
+        }
         return registerMeshGeometry(world, geometryName, std::move(allVertices), std::move(allIndices), allowBlasUpdate);
     }
 
     // Full Multi-Mesh PBR Prefab API:
-    // Loads an Assimp scene, registers each submesh geometry + deduplicated PBR textures via EcsRequests,
-    // and returns a named Flecs Prefab entity (`prefabName`) with a `ModelAssetManifest` for clean unloading.
-    // Instantiate into any scene via `world.entity("Hero").is_a(prefab).add<Component::TransformGpu>().set<Component::Transform>(...)`.
+    // Loads an Assimp scene, registers each submesh geometry (with optional automatic QEM LOD0..LOD3 chains!)
+    // + deduplicated PBR textures via EcsRequests, and returns a named Flecs Prefab entity (`prefabName`).
     inline flecs::entity loadModel(
         flecs::world& world,
         const std::string& prefabName,
         const std::string& modelPath,
         const std::string& defaultPipeName = "MeshPipe::Basic",
-        bool normalizeToUnitSize = false) {
+        bool normalizeToUnitSize = false,
+        bool autoGenerateLods = false,
+        const Shape::LodChainConfig& lodCfg = {}) {
         ScopedRootScope root(world);
 
         Assimp::Importer importer;
@@ -400,11 +433,17 @@ namespace Lynn::Assets {
             parsedMaterials[i] = mat;
         }
 
-        // Register each submesh geometry and attach prefab children
+        // Register each submesh geometry (optionally with QEM LOD0..LOD3!) and attach prefab children
         for (size_t i = 0; i < subMeshes.size(); ++i) {
             const std::string geoName = prefabName + "::SubMesh_" + std::to_string(i);
-            flecs::entity geoEntity = registerMeshGeometry(
-                world, geoName, std::move(subMeshes[i].vertices), std::move(subMeshes[i].indices), false);
+            flecs::entity geoEntity = autoGenerateLods
+                ? registerMeshGeometryAutoLod(
+                    world, geoName,
+                    Shape::MeshData{std::move(subMeshes[i].vertices), std::move(subMeshes[i].indices)},
+                    lodCfg, false)
+                : registerMeshGeometry(
+                    world, geoName,
+                    std::move(subMeshes[i].vertices), std::move(subMeshes[i].indices), false);
             manifest.registeredGeometries.push_back(geoEntity);
 
             const Component::Material mat = (subMeshes[i].materialIndex < parsedMaterials.size())

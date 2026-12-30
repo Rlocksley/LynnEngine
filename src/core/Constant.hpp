@@ -14,8 +14,12 @@ namespace Lynn::Core {
     constexpr uint32_t RAY_TYPE_SHADOW   = 1u;
 
     // TLAS 8-bit visibility mask bits (mirrors shader/lynn_rt_common.glsl)
-    constexpr uint8_t  MASK_PRIMARY       = 0x01u;
-    constexpr uint8_t  MASK_SHADOW_CASTER = 0x02u;
+    constexpr uint8_t  MASK_PRIMARY        = 0x01u;
+    constexpr uint8_t  MASK_REFLECTION     = 0x02u;
+    constexpr uint8_t  MASK_SHADOW_CASTER  = 0x04u;
+
+    // Asset-level Geometry/BLAS LOD capacity
+    constexpr uint32_t MAX_GEOMETRY_LODS   = 4u;
 
     // Default Game scene capacities (parameterized via RenderSceneConfig)
     constexpr uint32_t MAX_MESH_PIPELINES      = 64u;

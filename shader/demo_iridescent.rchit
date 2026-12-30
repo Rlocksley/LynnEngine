@@ -13,7 +13,8 @@ vec3 evalThinFilmIridescence(float cosTheta, float filmThicknessNm, float phaseS
 }
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
     vec3 N = s.shadingNormal;
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
@@ -29,7 +30,6 @@ void main() {
     vec3 rimGlow = irid * pow(1.0 - NdotV, 3.0) * 0.40;
 
     payload.radiance = direct + s.emission + rimGlow;
-    payload.hitT     = gl_HitTEXT;
     payload.flags    = LYNN_PAYLOAD_DID_HIT;
 
     if (payload.bounceDepth < pc.maxBounces) {
@@ -43,6 +43,7 @@ void main() {
             payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
             payload.nextDir     = reflect(gl_WorldRayDirectionEXT, Nrefl);
             payload.attenuation = clamp(reflAtten, vec3(0.0), vec3(0.95));
+            lynnPropagateRayCone(payload, s, s.roughness * s.roughness * 0.25);
             payload.flags      |= LYNN_PAYLOAD_CONTINUE;
         }
     }

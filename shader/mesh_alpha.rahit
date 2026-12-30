@@ -5,11 +5,10 @@ hitAttributeEXT vec2 attribs;
 
 void main() {
     uint meshId = uint(gl_InstanceCustomIndexEXT);
-    uint geoId = uMeshes.meshes[meshId].geometryInfoId;
-    GeometryInfo geo = uGeometries.infos[geoId];
+    uint geoId = lynnResolveActiveGeometryId(meshId);
 
-    VertexBufferRef vBuf = VertexBufferRef(geo.vertexAddress);
-    IndexBufferRef  iBuf = IndexBufferRef(geo.indexAddress);
+    VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
+    IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
 
     uint prim = uint(gl_PrimitiveID);
     uint i0 = iBuf.indices[prim * 3u + 0u];

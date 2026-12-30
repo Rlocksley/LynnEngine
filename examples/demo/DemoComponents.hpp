@@ -12,12 +12,15 @@ namespace LynnDemo {
         bool     bloomEnabled{true};
         bool     useSkyTexture{false};
         uint32_t texSize{512u};
+        uint32_t lodDebugMode{0u};
+        bool     enableLod{true};
     };
 
-    // Holds the optional FP16 HDR Sky Dome entity so 'T' can toggle live between analytical & textured sky.
+    // Holds the optional FP16 HDR Sky Dome entity & runtime RT config so 'T' and 'V' toggle live!
     struct DemoSkyToggle {
-        flecs::entity hdrSkyEntity{};
-        bool          usingTexture{false};
+        flecs::entity          hdrSkyEntity{};
+        bool                   usingTexture{false};
+        Lynn::RayTracingConfig rtCfg{};
     };
 
     enum class CameraMode : uint8_t {

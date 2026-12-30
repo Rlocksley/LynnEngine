@@ -14,8 +14,24 @@ void main() {
     uint rng = (pixel.y * 1973u + pixel.x * 9277u + pc.frameIndex * 26699u) | 1u;
     vec3 accumColor = vec3(0.0);
 
+    // Initialize true Ray-Cone pixel angular spread once per pixel (Ray Tracing Gems Ch. 20)
+    float pixelSpread = atan(2.0 * tan(uCamera.camPos.w * 0.5) / max(uCamera.screenSize.y, 1.0));
+    uint  initRayConePacked = packHalf2x16(vec2(0.0, pixelSpread));
+
     for (uint s = 0u; s < spp; ++s) {
-        vec2 jitter = (spp > 1u) ? vec2(lynnRand01(rng), lynnRand01(rng)) : vec2(0.5);
+        // Flicker-free deterministic Rotated-Grid Supersampling (RGSS) for 2x / 4x SPP!
+        vec2 jitter = vec2(0.5);
+        if (spp == 2u) {
+            jitter = (s == 0u) ? vec2(0.25, 0.75) : vec2(0.75, 0.25);
+        } else if (spp == 4u) {
+            const vec2 kRgss4[4] = vec2[4](
+                vec2(0.375, 0.125), vec2(0.875, 0.375),
+                vec2(0.125, 0.625), vec2(0.625, 0.875)
+            );
+            jitter = kRgss4[s];
+        } else if (spp > 1u) {
+            jitter = vec2(lynnRand01(rng), lynnRand01(rng));
+        }
         vec2 uv = (vec2(pixel) + jitter) / vec2(dims);
         // Vulkan NDC: x in [-1, 1], y in [-1, 1] (top = -1, bottom = +1, matches projection[1][1] *= -1)
         vec2 ndc = uv * 2.0 - 1.0;
@@ -27,23 +43,25 @@ void main() {
 
         vec3 throughput = vec3(1.0);
         vec3 sampleRadiance = vec3(0.0);
+        uint rayConePacked = initRayConePacked;
 
         for (uint bounce = 0u; bounce <= maxBounces; ++bounce) {
             if (!lynnIsValidRay(rayOrigin, rayDir)) break;
 
-            payload.radiance    = vec3(0.0);
-            payload.hitT        = -1.0;
-            payload.nextOrigin  = vec3(0.0);
-            payload.flags       = 0u;
-            payload.nextDir     = vec3(0.0);
-            payload.rngState    = rng;
-            payload.attenuation = vec3(0.0);
-            payload.bounceDepth = bounce;
+            payload.radiance      = vec3(0.0);
+            payload.rayConePacked = rayConePacked;
+            payload.nextOrigin    = vec3(0.0);
+            payload.flags         = 0u;
+            payload.nextDir       = vec3(0.0);
+            payload.rngState      = rng;
+            payload.attenuation   = vec3(0.0);
+            payload.bounceDepth   = bounce;
 
+            uint rayMask = (bounce == 0u) ? LYNN_VIS_PRIMARY : LYNN_VIS_REFLECTION;
             traceRayEXT(
                 uTlas,
                 gl_RayFlagsNoneEXT,
-                0xFFu,
+                rayMask,
                 LYNN_RAY_TYPE_RADIANCE,
                 LYNN_NUM_RAY_TYPES,
                 LYNN_RAY_TYPE_RADIANCE,
@@ -54,6 +72,7 @@ void main() {
                 0);
 
             rng = payload.rngState;
+            rayConePacked = payload.rayConePacked;
             sampleRadiance += throughput * payload.radiance;
 
             if ((payload.flags & LYNN_PAYLOAD_CONTINUE) == 0u) {

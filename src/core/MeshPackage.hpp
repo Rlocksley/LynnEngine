@@ -45,8 +45,13 @@ namespace Lynn::Core {
 
         void createMesh(MeshEntity entity, uint32_t pipeId, uint32_t transformId,
                         uint32_t localTransformId, uint32_t geoInfoId,
-                        const Material& material, uint32_t flags, uint8_t visibilityMask) {
-            Mesh gpuMesh(material, transformId, localTransformId, pipeId, geoInfoId, flags, visibilityMask);
+                        const Material& material, uint32_t flags, uint8_t visibilityMask,
+                        uint32_t lodClampAndFlags = 0x00000300u,
+                        float lodBias = 0.0f,
+                        float cullScreenRadius = -1.0f,
+                        float shadowCullScale = 0.35f) {
+            Mesh gpuMesh(material, transformId, localTransformId, pipeId, geoInfoId, flags, visibilityMask,
+                         lodClampAndFlags, lodBias, cullScreenRadius, shadowCullScale);
             const auto it = entityToMeshId_.find(entity);
             if (it == entityToMeshId_.end()) {
                 const MeshId id = meshBuffer_.allocate();

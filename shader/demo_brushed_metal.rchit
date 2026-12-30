@@ -6,7 +6,8 @@ layout(location = 0) rayPayloadInEXT RayPayload payload;
 hitAttributeEXT vec2 attribs;
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
     vec3 N = s.shadingNormal;
 
@@ -19,7 +20,6 @@ void main() {
     vec3 rim = rimTint * pow(1.0 - NdotV, 4.0) * 0.12 * s.baseColor * s.ao;
 
     payload.radiance = direct + s.emission + rim;
-    payload.hitT     = gl_HitTEXT;
     payload.flags    = LYNN_PAYLOAD_DID_HIT;
 
     // Crisp metallic / clearcoat Fresnel reflection bounce (coherent macro-normal preserves BVH speed & clean reflections)
@@ -35,6 +35,7 @@ void main() {
             payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
             payload.nextDir     = reflect(gl_WorldRayDirectionEXT, Nrefl);
             payload.attenuation = min(reflAtten, vec3(0.95));
+            lynnPropagateRayCone(payload, s, s.roughness * s.roughness * 0.30);
             payload.flags      |= LYNN_PAYLOAD_CONTINUE;
         }
     }

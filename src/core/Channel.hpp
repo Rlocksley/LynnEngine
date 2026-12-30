@@ -71,6 +71,10 @@ namespace Lynn {
             MaterialData    material{};
             uint32_t        flags{1u};
             uint8_t         visibilityMask{0xFFu};
+            uint32_t        lodClampAndFlags{0x00000300u};
+            float           lodBias{0.0f};
+            float           cullScreenRadius{-1.0f};
+            float           shadowCullScale{0.35f};
         };
         struct DestroyMesh { flecs::entity_t entity{0u}; };
 
@@ -82,6 +86,12 @@ namespace Lynn {
             flecs::entity_t entity{0u};
             std::vector<Vertex::Mesh> vertices;
             std::vector<uint32_t> indices;
+            bool allowBlasUpdate{false};
+        };
+        struct RegisterMeshGeometryLod {
+            flecs::entity_t entity{0u};
+            std::vector<std::pair<std::vector<Vertex::Mesh>, std::vector<uint32_t>>> lodLevels;
+            glm::vec4 screenThresholds{0.18f, 0.08f, 0.03f, 0.004f};
             bool allowBlasUpdate{false};
         };
         struct UnregisterMeshGeometry { flecs::entity_t entity{0u}; };
@@ -111,7 +121,7 @@ namespace Lynn {
             CreateMesh, DestroyMesh,
             CreateLight, DestroyLight,
             UpdateCamera,
-            RegisterMeshGeometry, UnregisterMeshGeometry,
+            RegisterMeshGeometry, RegisterMeshGeometryLod, UnregisterMeshGeometry,
             RegisterTexture, UnregisterTexture,
             RegisterMeshPipe, UnregisterMeshPipe,
             SetRayGenShader, SetMissShader, SetSkyTexture,

@@ -6,7 +6,8 @@ layout(location = 0) rayPayloadInEXT RayPayload payload;
 hitAttributeEXT vec2 attribs;
 
 void main() {
-    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth);
+    HitSurface s = lynnFetchHitSurface(attribs, payload.bounceDepth, payload.rayConePacked);
+    if (lynnApplyLodDebug(payload, s)) return;
     vec3 V = lynnSafeNormalize(-gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
     vec3 N = s.shadingNormal;
     float NdotV = clamp(dot(N, V), 0.0, 1.0);
@@ -29,7 +30,6 @@ void main() {
         s.baseColor * 0.25, 0.22, 0.80);
 
     payload.radiance = direct * 0.35 + hdrGlow;
-    payload.hitT     = gl_HitTEXT;
     payload.flags    = LYNN_PAYLOAD_DID_HIT;
 
     // Optional faint specular glaze on bright energy conduits
@@ -38,6 +38,7 @@ void main() {
         payload.nextOrigin  = lynnOffsetRayOrigin(s.worldPos, s.geomNormal);
         payload.nextDir     = reflect(gl_WorldRayDirectionEXT, N);
         payload.attenuation = vec3(F * s.reflectivity);
+        lynnPropagateRayCone(payload, s, 0.08);
         payload.flags      |= LYNN_PAYLOAD_CONTINUE;
     }
 }

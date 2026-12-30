@@ -1275,4 +1275,102 @@ namespace Lynn::Shape::Procedural {
         return out;
     }
 
+    // =========================================================================
+    // Exact Analytic Multi-Tessellation Procedural LOD Chains (LOD0..LOD3)
+    // =========================================================================
+
+    MeshLodChain createSphereLodChain(
+        float radius, uint32_t sectorsLod0, uint32_t stacksLod0, const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t s0 = std::max(16u, sectorsLod0);
+        const uint32_t t0 = std::max(10u, stacksLod0);
+        c.levels.push_back(createSphere(radius, s0, t0));
+        c.levels.push_back(createSphere(radius, std::max(12u, s0 / 2u), std::max(8u, t0 / 2u)));
+        c.levels.push_back(createSphere(radius, std::max(10u, s0 / 4u), std::max(6u, t0 / 3u)));
+        c.levels.push_back(createSphere(radius, 8u, 5u));
+        return c;
+    }
+
+    MeshLodChain createBeveledTorusLodChain(
+        float majorRadius, float minorRadius, uint32_t majorSegsLod0, uint32_t minorSegsLod0,
+        bool flatMinor, const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t m0 = std::max(24u, majorSegsLod0);
+        const uint32_t n0 = std::max(6u, minorSegsLod0);
+        c.levels.push_back(createBeveledTorus(majorRadius, minorRadius, m0, n0, flatMinor));
+        c.levels.push_back(createBeveledTorus(majorRadius, minorRadius, std::max(16u, (m0 * 55u) / 100u), std::max(5u, (n0 * 75u) / 100u), flatMinor));
+        c.levels.push_back(createBeveledTorus(majorRadius, minorRadius, std::max(12u, (m0 * 30u) / 100u), std::max(4u, n0 / 2u), flatMinor));
+        c.levels.push_back(createBeveledTorus(majorRadius, minorRadius, std::max(8u, (m0 * 18u) / 100u), 4u, true));
+        return c;
+    }
+
+    MeshLodChain createPolygonalRingLodChain(
+        uint32_t sidesLod0, float innerRadius, float outerRadius, float height, float bevel,
+        const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t s0 = std::max(12u, sidesLod0);
+        c.levels.push_back(createPolygonalRing(s0, innerRadius, outerRadius, height, bevel));
+        c.levels.push_back(createPolygonalRing(std::max(10u, (s0 * 60u) / 100u), innerRadius, outerRadius, height, bevel));
+        c.levels.push_back(createPolygonalRing(std::max(8u, (s0 * 38u) / 100u), innerRadius, outerRadius, height, 0.0f));
+        c.levels.push_back(createPolygonalRing(std::max(6u, s0 / 4u), innerRadius, outerRadius, height, 0.0f));
+        return c;
+    }
+
+    MeshLodChain createGearRingLodChain(
+        uint32_t teethLod0, float innerRadius, float rootRadius, float tipRadius, float height,
+        const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t t0 = std::max(12u, teethLod0);
+        const float meanOuter = 0.5f * (rootRadius + tipRadius);
+        c.levels.push_back(createGearRing(t0, innerRadius, rootRadius, tipRadius, height));
+        c.levels.push_back(createGearRing(std::max(8u, t0 / 2u), innerRadius, rootRadius, tipRadius, height));
+        c.levels.push_back(createPolygonalRing(std::max(12u, t0 / 2u), innerRadius, meanOuter, height, 0.0f));
+        c.levels.push_back(createPolygonalRing(8u, innerRadius, meanOuter, height, 0.0f));
+        return c;
+    }
+
+    MeshLodChain createArchGateLodChain(
+        float spanWidth, float height, float depth, float thickness, uint32_t archSegsLod0,
+        const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t a0 = std::max(12u, archSegsLod0);
+        c.levels.push_back(createArchGate(spanWidth, height, depth, thickness, a0));
+        c.levels.push_back(createArchGate(spanWidth, height, depth, thickness, std::max(10u, a0 / 2u)));
+        c.levels.push_back(createArchGate(spanWidth, height, depth, thickness, std::max(6u, a0 / 3u)));
+        c.levels.push_back(createArchGate(spanWidth, height, depth, thickness, 4u));
+        return c;
+    }
+
+    MeshLodChain createTwistedRibbonLodChain(
+        float radius, float height, float turns, float ribbonWidth, float thickness, uint32_t stepsLod0,
+        const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        const uint32_t st0 = std::max(32u, stepsLod0);
+        c.levels.push_back(createTwistedRibbon(radius, height, turns, ribbonWidth, thickness, st0));
+        c.levels.push_back(createTwistedRibbon(radius, height, turns, ribbonWidth, thickness, std::max(24u, st0 / 2u)));
+        c.levels.push_back(createTwistedRibbon(radius, height, turns, ribbonWidth, thickness, std::max(16u, st0 / 4u)));
+        c.levels.push_back(createTwistedRibbon(radius, height, turns, ribbonWidth, thickness, std::max(12u, st0 / 6u)));
+        return c;
+    }
+
+    MeshLodChain createGeodesicFrameLodChain(
+        float radius, float strutRadius, uint32_t subdivisionsLod0,
+        const glm::vec4& screenThresholds) {
+        MeshLodChain c{};
+        c.screenThresholds = screenThresholds;
+        c.levels.push_back(createGeodesicFrame(radius, strutRadius, subdivisionsLod0));
+        if (subdivisionsLod0 > 0u) {
+            c.levels.push_back(createGeodesicFrame(radius, strutRadius * 1.15f, subdivisionsLod0 - 1u));
+        }
+        c.levels.push_back(createGeodesicFrame(radius, strutRadius * 1.30f, 0u));
+        c.levels.push_back(createIcosahedron(radius * 0.96f, 0u, true));
+        return c;
+    }
+
 } // namespace Lynn::Shape::Procedural

@@ -88,7 +88,8 @@ namespace Lynn::Core {
         const MeshPackage& meshes,
         const GeometryPackage& geometries,
         const LightPackage& lights,
-        const TexturePackage& textures) {
+        const TexturePackage& textures,
+        const IBufferResource& meshLodRuntimeBuffer) {
         const VkShaderStageFlags allRtStages =
             VK_SHADER_STAGE_RAYGEN_BIT_KHR |
             VK_SHADER_STAGE_MISS_BIT_KHR |
@@ -108,6 +109,8 @@ namespace Lynn::Core {
             .addStorageBuffer(6u, lights.getLightBuffer(),
                 VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)
             .addTextureVector(7u, textures.getTextures(), textures.getMaxTextures(), allRtStages, true)
+            .addStorageBuffer(8u, meshLodRuntimeBuffer,
+                VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR)
             .addPushConstantRange(allRtStages, 0u, sizeof(RtPushConstants))
             .build();
     }
@@ -633,8 +636,11 @@ namespace Lynn::Core {
         pc.samplesPerPixel = std::max(1u, config_.samplesPerPixel);
         pc.lightCount      = lightCount;
         pc.exposure        = config_.exposure;
+        pc.flags           = config_.enableLod ? 1u : 0u; // bit0=enableRayCones
         pc.skyTextureId    = skyTextureId_;
         pc.skyParamsPacked = glm::packHalf2x16(glm::vec2(skyRotationRad_, skyIntensity_));
+        pc.lodTexBias      = -std::clamp(config_.lodBias, -3.0f, 3.0f); // positive lodBias -> sharper -> negative mip bias
+        pc.lodDebugMode    = static_cast<uint32_t>(config_.lodDebugMode);
 
         const VkShaderStageFlags allRtStages =
             VK_SHADER_STAGE_RAYGEN_BIT_KHR |

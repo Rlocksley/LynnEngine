@@ -20,13 +20,24 @@ namespace Lynn {
         uint8_t     defaultVisibilityMask{0xFFu};
     };
 
+    enum class LodDebugMode : uint32_t {
+        Off              = 0u, // Standard PBR + Ray Tracing
+        GeometryLodColor = 1u, // Geometry LOD Heatmap: LOD0=Green, LOD1=Yellow, LOD2=Orange, LOD3=Red
+        RayConeMipLevel  = 2u  // Ray-Cone Texture Mip Heatmap: Mip0=Blue -> Mip2=Green -> Mip4=Yellow -> Mip6+=Red
+    };
+
     struct RayTracingConfig {
-        uint32_t maxBounces{3u};
-        uint32_t maxRecursionDepth{2u};
-        uint32_t samplesPerPixel{1u};
-        float    exposure{1.0f};
-        float    bloomIntensity{0.0f};
-        float    bloomThreshold{1.15f};
+        uint32_t     maxBounces{3u};
+        uint32_t     maxRecursionDepth{2u};
+        uint32_t     samplesPerPixel{1u};
+        float        exposure{1.0f};
+        float        bloomIntensity{0.0f};
+        float        bloomThreshold{1.15f};
+        bool         enableLod{true};
+        bool         enableDistanceCulling{true};
+        float        lodBias{0.0f};           // Global bias (-2.0..+2.0; >0 sharper, <0 coarser)
+        float        lodHysteresis{0.12f};    // Anti-popping deadband fraction (0.0..0.30)
+        LodDebugMode lodDebugMode{LodDebugMode::Off};
     };
 
 } // namespace Lynn

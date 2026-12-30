@@ -24,16 +24,20 @@ struct Mesh {
     uint     localTransformId; // offset 160
     uint     flags;            // offset 164
     uint     visibilityMask;   // offset 168
-    uint     _pad0;            // offset 172
-}; // 176 B (matches C++ Lynn::Core::Mesh)
+    uint     lodClampAndFlags; // offset 172
+    float    lodBias;          // offset 176
+    float    cullScreenRadius; // offset 180
+    float    shadowCullScale;  // offset 184
+    float    _lodPad;          // offset 188
+}; // 192 B (matches C++ Lynn::Core::Mesh)
 
 struct MeshInstance {
     Mesh mesh;
-    uint meshId; // offset 176
+    uint meshId; // offset 192
     uint _pad0;
     uint _pad1;
     uint _pad2;
-}; // 192 B
+}; // 208 B
 
 layout(set = 0, binding = 0, scalar) readonly buffer InInstances {
     MeshInstance instances[];

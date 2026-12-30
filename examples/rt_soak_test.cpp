@@ -5,8 +5,11 @@
 //   3. Dynamic MeshPipe register/unregister SBT stability across 8 cycles
 //   4. 10,000-cube instancing stress test sharing 1 compacted BLAS
 //   5. Dynamic ProcTex 8-slot PBR material + FP16 HDR Sky register/unregister leak test (6 cycles)
+//   6. Dynamic 4-tier QEM + Analytic LOD chain register/unregister + multi-tier selection leak test (6 cycles)
 #include <app/App.hpp>
 #include <proctex/ProcTex.hpp>
+#include <shape/ProceduralShapes.hpp>
+#include <shape/MeshSimplifier.hpp>
 
 using namespace Lynn;
 
@@ -17,9 +20,12 @@ namespace {
         Core::VramStats vramAfterPipeSoak{};
         Core::VramStats vramAfterInstanceStress{};
         Core::VramStats vramAfterProcTexSoak{};
+        Core::VramStats vramAfterLodSoak{};
+        Core::LodStats  peakLodStats{};
         uint32_t modelCyclesCompleted{0u};
         uint32_t pipeCyclesCompleted{0u};
         uint32_t procTexCyclesCompleted{0u};
+        uint32_t lodCyclesCompleted{0u};
         bool     instancingCompleted{false};
         bool     finished{false};
     };
@@ -47,6 +53,10 @@ struct SoakDriver {
         ProcTexRender,
         ProcTexUnregister,
         ProcTexFlush,
+        LodRegister,
+        LodRender,
+        LodUnregister,
+        LodFlush,
         Done
     };
 
@@ -57,6 +67,7 @@ struct SoakDriver {
         std::vector<flecs::entity> spawned;
         ProcTex::RegisteredMaterialSet activeMatSet{};
         flecs::entity activeSky{};
+        std::string activeLodGeoName{};
     };
 
     explicit SoakDriver(flecs::world& world) {
@@ -350,6 +361,83 @@ struct SoakDriver {
                                 std::cout << "[Soak] Post-ProcTexSoak (" << st.cycle << " cycles) VRAM: allocs="
                                           << gReport.vramAfterProcTexSoak.allocationCount
                                           << " bytes=" << gReport.vramAfterProcTexSoak.allocationBytes << std::endl;
+                                st.cycle = 0u;
+                                st.phase = Phase::LodRegister;
+                            }
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::LodRegister: {
+                        const uint32_t cyc = st.cycle;
+                        DeferWorldAction(w, [&st, cyc](flecs::world& ww) {
+                            const std::string geoName = "Mesh::SoakLod_" + std::to_string(cyc);
+                            st.activeLodGeoName = geoName;
+                            flecs::entity geo{};
+                            if (cyc % 2u == 0u) {
+                                geo = Assets::registerMeshLodChain(
+                                    ww, geoName,
+                                    Shape::Procedural::createSphereLodChain(1.0f, 36u, 20u, {0.20f, 0.09f, 0.04f, 0.014f}));
+                            } else {
+                                Shape::MeshData src = Shape::Procedural::createBeveledTorus(1.1f, 0.28f, 36u, 10u, false);
+                                geo = Assets::registerMeshGeometryAutoLod(
+                                    ww, geoName, src,
+                                    {.triangleRatios = {0.45f, 0.20f, 0.08f}, .screenThresholds = {0.20f, 0.09f, 0.04f, 0.014f}});
+                            }
+                            auto pipe = ww.lookup("MeshPipe::Basic");
+                            // Spawn 160 instances across distances 2m..170m to exercise LOD0..LOD3 + shadow-only + full culling!
+                            for (int i = 0; i < 160; ++i) {
+                                const float z = 9.0f - static_cast<float>(i) * 1.15f;
+                                const float x = (static_cast<float>(i % 7) - 3.0f) * 2.4f;
+                                auto e = ww.entity(("LodInst_" + std::to_string(cyc) + "_" + std::to_string(i)).c_str())
+                                    .add<Component::TransformGpu>()
+                                    .add<Component::Static>()
+                                    .set<Component::Transform>({.position = {x, 0.0f, z}});
+                                e.child()
+                                    .set<Component::Mesh>({.mesh = geo, .pipeline = pipe})
+                                    .set<Component::Material>({.albedo = {0.9f, 0.72f, 0.35f, 1.0f}, .roughness = 0.25f, .metallic = 0.85f});
+                                st.spawned.push_back(e);
+                            }
+                        });
+                        st.phase = Phase::LodRender;
+                        st.phaseTicks = 0u;
+                        break;
+                    }
+
+                    case Phase::LodRender:
+                        if (st.phaseTicks >= 8u) {
+                            st.phase = Phase::LodUnregister;
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::LodUnregister:
+                        DeferWorldAction(w, [&st](flecs::world& ww) {
+                            for (auto e : st.spawned) {
+                                if (e.is_valid()) e.destruct();
+                            }
+                            st.spawned.clear();
+                            if (!st.activeLodGeoName.empty()) {
+                                Assets::unregisterMeshGeometry(ww, st.activeLodGeoName);
+                                st.activeLodGeoName.clear();
+                            }
+                        });
+                        ++st.cycle;
+                        gReport.lodCyclesCompleted = st.cycle;
+                        st.phase = Phase::LodFlush;
+                        st.phaseTicks = 0u;
+                        break;
+
+                    case Phase::LodFlush:
+                        if (st.phaseTicks >= 10u) {
+                            if (st.cycle < 6u) {
+                                st.phase = Phase::LodRegister;
+                            } else {
+                                if (st.phaseTicks < 25u) break;
+                                gReport.vramAfterLodSoak = Core::getVramStats();
+                                std::cout << "[Soak] Post-LodSoak (" << st.cycle << " cycles) VRAM: allocs="
+                                          << gReport.vramAfterLodSoak.allocationCount
+                                          << " bytes=" << gReport.vramAfterLodSoak.allocationBytes << std::endl;
                                 st.phase = Phase::Done;
                                 gReport.finished = true;
                                 Core::isRunning.store(false, std::memory_order_release);
@@ -411,6 +499,8 @@ int main(int argc, char** argv) {
                                   - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
     const int64_t allocDeltaProcTex = static_cast<int64_t>(gReport.vramAfterProcTexSoak.allocationCount)
                                     - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
+    const int64_t allocDeltaLod     = static_cast<int64_t>(gReport.vramAfterLodSoak.allocationCount)
+                                    - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
 
     std::cout << "=== Verification Summary ===" << std::endl;
     std::cout << "  Completed all soak phases : " << (gReport.finished ? "YES" : "NO") << std::endl;
@@ -418,24 +508,28 @@ int main(int argc, char** argv) {
     std::cout << "  Dynamic MeshPipe cycles   : " << gReport.pipeCyclesCompleted << std::endl;
     std::cout << "  10K-cube instancing test  : " << (gReport.instancingCompleted ? "PASS" : "FAIL") << std::endl;
     std::cout << "  ProcTex 8-slot+Sky cycles : " << gReport.procTexCyclesCompleted << std::endl;
+    std::cout << "  4-Tier LOD chain cycles   : " << gReport.lodCyclesCompleted << std::endl;
     std::cout << "  Vulkan validation errors  : " << valErrors << std::endl;
     std::cout << "  Vulkan validation warnings: " << valWarnings << std::endl;
     std::cout << "  VMA alloc delta (models)  : " << allocDeltaModel << std::endl;
     std::cout << "  VMA alloc delta (pipes)   : " << allocDeltaPipe << std::endl;
     std::cout << "  VMA alloc delta (10K inst): " << allocDeltaInst << std::endl;
     std::cout << "  VMA alloc delta (ProcTex) : " << allocDeltaProcTex << std::endl;
+    std::cout << "  VMA alloc delta (LOD)     : " << allocDeltaLod << std::endl;
 
     const bool pass = gReport.finished
                    && gReport.modelCyclesCompleted >= 15u
                    && gReport.pipeCyclesCompleted >= 8u
                    && gReport.instancingCompleted
                    && gReport.procTexCyclesCompleted >= 6u
+                   && gReport.lodCyclesCompleted >= 6u
                    && valErrors == 0u
                    && valWarnings == 0u
                    && std::abs(allocDeltaModel)   <= 2
                    && std::abs(allocDeltaPipe)    <= 2
                    && std::abs(allocDeltaInst)    <= 2
-                   && std::abs(allocDeltaProcTex) <= 2;
+                   && std::abs(allocDeltaProcTex) <= 2
+                   && std::abs(allocDeltaLod)     <= 2;
 
     std::cout << (pass ? ">>> ALL VERIFICATION GATES PASSED <<<" : ">>> VERIFICATION FAILED <<<") << std::endl;
     return pass ? 0 : 1;

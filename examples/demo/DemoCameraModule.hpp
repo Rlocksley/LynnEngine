@@ -55,6 +55,7 @@ namespace LynnDemo {
                       << "  [L]         Toggle Seamless Loop (currently " << (opts.loopClip ? "ON" : "OFF") << ")\n"
                       << "  [1] - [6]   Jump Directly to Act 1..6\n"
                       << "  [T]         Toggle Analytical vs ProcTex FP16 HDR Sky Dome\n"
+                      << "  [V]         Cycle LOD Debug View (PBR -> Geometry LOD -> Ray-Cone Mip)\n"
                       << "  [ESC]       Exit\n"
                       << "======================================================================\n";
             if (opts.autoplay) {
@@ -90,6 +91,17 @@ namespace LynnDemo {
                                 Lynn::Assets::clearSkyTexture(it.world());
                                 std::cout << "[DemoCamera] Sky: Analytical Animated Astral Eclipse\n";
                             }
+                        }
+                    }
+
+                    // V -> cycle Unified RT LOD Debug Heatmap (Off -> Geometry LOD -> Ray-Cone Mip)
+                    if (input.wasKeyPressedThisFrame(Lynn::KeyCode::keyV)) {
+                        if (auto* st = it.world().try_get_mut<DemoSkyToggle>()) {
+                            const uint32_t next = (static_cast<uint32_t>(st->rtCfg.lodDebugMode) + 1u) % 3u;
+                            st->rtCfg.lodDebugMode = static_cast<Lynn::LodDebugMode>(next);
+                            Lynn::Assets::updateRayTracingConfig(it.world(), st->rtCfg);
+                            static constexpr const char* kNames[3] = {"OFF (PBR)", "Geometry LOD Heatmap", "Ray-Cone Mip Heatmap"};
+                            std::cout << "[DemoCamera] LOD Debug -> " << kNames[next] << "\n";
                         }
                     }
 

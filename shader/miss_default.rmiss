@@ -6,8 +6,9 @@ layout(location = 0) rayPayloadInEXT RayPayload payload;
 void main() {
     vec3 dir = lynnSafeNormalize(gl_WorldRayDirectionEXT, vec3(0.0, 1.0, 0.0));
     if (pc.skyTextureId != LYNN_INVALID_INDEX) {
-        payload.radiance = lynnSampleSkyTexture(dir, float(payload.bounceDepth) * 1.25);
-        payload.hitT     = -1.0;
+        vec2 cone = unpackHalf2x16(payload.rayConePacked);
+        float skyLod = max(float(payload.bounceDepth) * 1.1, clamp(log2(max(cone.y * 512.0, 1.0)), 0.0, 5.0));
+        payload.radiance = lynnSampleSkyTexture(dir, skyLod);
         payload.flags    = 0u;
         return;
     }
@@ -28,6 +29,5 @@ void main() {
     sky += vec3(1.0, 0.92, 0.80) * (pow(sunDot, 256.0) * 3.0 + pow(sunDot, 16.0) * 0.18);
 
     payload.radiance = sky;
-    payload.hitT     = -1.0;
     payload.flags    = 0u;
 }

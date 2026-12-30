@@ -53,6 +53,21 @@ namespace Lynn::Assets {
         return e;
     }
 
+    // Registers a 1..4 tier LOD geometry chain atomically under ONE named Flecs entity!
+    inline flecs::entity registerMeshGeometryLod(
+        flecs::world& world,
+        const std::string& name,
+        std::vector<std::pair<std::vector<Vertex::Mesh>, std::vector<uint32_t>>> lodLevels,
+        const glm::vec4& screenThresholds = {0.18f, 0.08f, 0.03f, 0.004f},
+        bool allowBlasUpdate = false) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterMeshGeometryLod{
+            e.id(), std::move(lodLevels), screenThresholds, allowBlasUpdate
+        });
+        return e;
+    }
+
     template<typename ShapeT>
     inline flecs::entity registerShape(
         flecs::world& world,
@@ -121,7 +136,7 @@ namespace Lynn::Assets {
         GetChannel(world).send(EcsRequest::SetSkyTexture{0u, 0.0f, 1.0f});
     }
 
-    inline void updateRayTracingConfig(flecs::world& world, const RayTracingConfig& cfg) {
+    inline void updateRayTracingConfig(const flecs::world& world, const RayTracingConfig& cfg) {
         GetChannel(world).send(EcsRequest::UpdateRayTracingConfig{cfg});
     }
 

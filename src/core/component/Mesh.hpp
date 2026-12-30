@@ -6,6 +6,8 @@
 #include "component/Transform.hpp"
 #include "component/TransformGpu.hpp"
 #include "component/Static.hpp"
+#include "component/LodSettings.hpp"
+#include "instance/MeshInstance.hpp"
 
 namespace Lynn {
     namespace Component {
@@ -25,6 +27,7 @@ namespace Lynn {
         struct Mesh {
             explicit Mesh(flecs::world& world) {
                 world.component<Component::Mesh>();
+                world.component<Component::LodSettings>();
 
                 // Order-independent dirty-tag observer pair (Flecs 4.1 safe!)
                 world.observer<const Component::Mesh, const Component::Material>()
@@ -69,6 +72,20 @@ namespace Lynn {
                         });
                     });
 
+                // Observe Component::LodSettings on either the mesh child entity OR its TransformGpu parent
+                world.observer<const Component::LodSettings>()
+                    .event(flecs::OnAdd)
+                    .event(flecs::OnSet)
+                    .event(flecs::OnRemove)
+                    .each([](flecs::entity e, const Component::LodSettings&) {
+                        if (e.has<Component::Mesh>()) {
+                            e.add<Component::MeshGpuDirty>();
+                        }
+                        e.children([](flecs::entity child) {
+                            if (child.has<Component::Mesh>()) child.add<Component::MeshGpuDirty>();
+                        });
+                    });
+
                 world.system<const Component::Mesh, const Component::Material>("EcsRequest::CreateMesh System")
                     .with<Component::MeshGpuDirty>()
                     .kind(world.lookup("Lynn::Module::EcsRequestPhases::EcsRequestObjects3D"))
@@ -89,6 +106,20 @@ namespace Lynn {
                                 if (meshes[i].alphaTested) flags |= 1u << 2;
                                 if (meshes[i].twoSided) flags |= 1u << 3;
 
+                                // Resolve optional per-entity Component::LodSettings (child overrides parent)
+                                Component::LodSettings lodCfg{};
+                                if (const auto* childLod = entity.try_get<Component::LodSettings>()) {
+                                    lodCfg = *childLod;
+                                } else if (transformOwner.is_valid()) {
+                                    if (const auto* parentLod = transformOwner.try_get<Component::LodSettings>()) {
+                                        lodCfg = *parentLod;
+                                    }
+                                }
+                                const uint8_t lodFlags =
+                                    (lodCfg.disableLod ? static_cast<uint8_t>(Core::MESH_LOD_FLAG_DISABLE_LOD) : 0u) |
+                                    (lodCfg.neverCull  ? static_cast<uint8_t>(Core::MESH_LOD_FLAG_NEVER_CULL)  : 0u);
+                                const uint32_t lodClamp = Core::packMeshLodClampAndFlags(lodCfg.minLod, lodCfg.maxLod, lodFlags);
+
                                 batch.push_back(EcsRequest::CreateMesh{
                                     transformOwner.id(),
                                     entity.id(),
@@ -96,7 +127,11 @@ namespace Lynn {
                                     meshes[i].pipeline.id(),
                                     EcsRequest::MaterialData{materials[i]},
                                     flags,
-                                    meshes[i].visibilityMask
+                                    meshes[i].visibilityMask,
+                                    lodClamp,
+                                    lodCfg.lodBias,
+                                    lodCfg.cullScreenRadius,
+                                    lodCfg.shadowCullScale
                                 });
                                 entity.remove<Component::MeshGpuDirty>();
                             }

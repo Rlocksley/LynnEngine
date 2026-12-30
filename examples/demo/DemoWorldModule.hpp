@@ -16,6 +16,13 @@ namespace LynnDemo {
             return Lynn::Assets::registerMeshGeometry(
                 world, name, std::move(data.vertices), std::move(data.indices), false);
         }
+
+        inline flecs::entity registerProcLodMesh(
+            flecs::world& world,
+            const std::string& name,
+            Lynn::Shape::MeshLodChain&& chain) {
+            return Lynn::Assets::registerMeshLodChain(world, name, std::move(chain), false);
+        }
     } // namespace Detail
 
     // Builds the entire "Astral Tesseract" geometric-fantasy ray-traced world using
@@ -71,23 +78,35 @@ namespace LynnDemo {
                 {"Astral::SkyEclipseHdr",   PT::makeCacheKey("astral_sky_eclipse",      2048u, 1024u, 9137u), []()      { return PT::Sky::astralEclipseHdr(2048u, 1024u, 9137u); }}
             }, PT::CacheConfig::Default());
 
-            // Wire optional FP16 HDR Sky Dome toggle ('T' key or --sky-tex)
+            // Wire optional FP16 HDR Sky Dome toggle ('T' key or --sky-tex) & live LOD debug toggle ('V')
             const flecs::entity hdrSkyTex = astralSets[7].slot(MaterialTextureSlot::Emission);
             world.component<DemoSkyToggle>().add(flecs::Singleton);
-            world.set<DemoSkyToggle>({.hdrSkyEntity = hdrSkyTex, .usingTexture = opts.useSkyTexture});
+            RayTracingConfig demoRtCfg{
+                .maxBounces            = 7u,
+                .samplesPerPixel       = 1u,
+                .exposure              = 1.04f,
+                .bloomIntensity        = opts.bloomEnabled ? 0.22f : 0.0f,
+                .bloomThreshold        = 1.28f,
+                .enableLod             = opts.enableLod,
+                .enableDistanceCulling = true,
+                .lodBias               = 0.0f,
+                .lodHysteresis         = 0.12f,
+                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.lodDebugMode, 2u))
+            };
+            world.set<DemoSkyToggle>({.hdrSkyEntity = hdrSkyTex, .usingTexture = opts.useSkyTexture, .rtCfg = demoRtCfg});
             if (opts.useSkyTexture && hdrSkyTex.is_valid()) {
                 Assets::setSkyTexture(world, hdrSkyTex, 0.0f, 1.0f);
             }
 
-            // Register all procedural meshes (16 distinct geometries -> shared BLASes!)
+            // Register all procedural meshes (curved architectural & kinetic meshes use 4-tier analytic BLAS LOD chains!)
             auto mSanctuaryFloor = Detail::registerProcMesh(world, "Mesh::SanctuaryFloor",
                 Proc::createOctagonalPlate(26.5f, 0.85f, 0.16f));
             auto mCausewayFloor  = Detail::registerProcMesh(world, "Mesh::CausewayFloor",
                 Proc::createBeveledBox({6.2f, 0.42f, 22.5f}, 0.08f, 1u));
             auto mNorthBridge    = Detail::registerProcMesh(world, "Mesh::NorthBridge",
                 Proc::createBeveledBox({4.2f, 0.40f, 11.0f}, 0.08f, 1u));
-            auto mArchGate       = Detail::registerProcMesh(world, "Mesh::ArchGate",
-                Proc::createArchGate(10.6f, 10.4f, 1.15f, 0.85f, 22u));
+            auto mArchGate       = Detail::registerProcLodMesh(world, "Mesh::ArchGate",
+                Proc::createArchGateLodChain(10.6f, 10.4f, 1.15f, 0.85f, 22u, {0.26f, 0.12f, 0.05f, 0.0f}));
             auto mArchTrim       = Detail::registerProcMesh(world, "Mesh::ArchTrim",
                 Proc::createBeveledBox({0.14f, 3.2f, 0.18f}, 0.03f, 1u));
             auto mObelisk        = Detail::registerProcMesh(world, "Mesh::Obelisk",
@@ -96,22 +115,22 @@ namespace LynnDemo {
                 Proc::createObelisk(2.1f, 1.1f, 13.5f, 2.8f));
             auto mZiggurat       = Detail::registerProcMesh(world, "Mesh::Ziggurat",
                 Proc::createSteppedZiggurat(4u, 6.2f, 2.7f, 2.15f, 8u));
-            auto mPortalRing     = Detail::registerProcMesh(world, "Mesh::PortalRing",
-                Proc::createPolygonalRing(32u, 4.60f, 5.75f, 1.10f, 0.12f));
-            auto mPortalGear     = Detail::registerProcMesh(world, "Mesh::PortalGear",
-                Proc::createGearRing(32u, 5.65f, 6.10f, 6.65f, 0.46f));
-            auto mPortalGlowRing = Detail::registerProcMesh(world, "Mesh::PortalGlowRing",
-                Proc::createPolygonalRing(32u, 4.44f, 4.64f, 0.24f, 0.03f));
+            auto mPortalRing     = Detail::registerProcLodMesh(world, "Mesh::PortalRing",
+                Proc::createPolygonalRingLodChain(32u, 4.60f, 5.75f, 1.10f, 0.12f, {0.26f, 0.12f, 0.05f, 0.0f}));
+            auto mPortalGear     = Detail::registerProcLodMesh(world, "Mesh::PortalGear",
+                Proc::createGearRingLodChain(32u, 5.65f, 6.10f, 6.65f, 0.46f, {0.28f, 0.13f, 0.05f, 0.0f}));
+            auto mPortalGlowRing = Detail::registerProcLodMesh(world, "Mesh::PortalGlowRing",
+                Proc::createPolygonalRingLodChain(32u, 4.44f, 4.64f, 0.24f, 0.03f, {0.24f, 0.11f, 0.045f, 0.0f}));
             auto mIrisBlade      = Detail::registerProcMesh(world, "Mesh::IrisBlade",
                 Proc::createIrisBlade(0.35f, 4.55f, 0.22f, 0.56f));
-            auto mGyroOuter      = Detail::registerProcMesh(world, "Mesh::GyroOuter",
-                Proc::createGearRing(36u, 6.35f, 6.82f, 7.25f, 0.42f));
-            auto mGyroMid        = Detail::registerProcMesh(world, "Mesh::GyroMid",
-                Proc::createBeveledTorus(5.20f, 0.28f, 64u, 8u, true));
-            auto mGyroInner      = Detail::registerProcMesh(world, "Mesh::GyroInner",
-                Proc::createPolygonalRing(24u, 3.68f, 3.98f, 0.28f, 0.04f));
-            auto mGeodesicCage   = Detail::registerProcMesh(world, "Mesh::GeodesicCage",
-                Proc::createGeodesicFrame(2.92f, 0.075f, 1u));
+            auto mGyroOuter      = Detail::registerProcLodMesh(world, "Mesh::GyroOuter",
+                Proc::createGearRingLodChain(36u, 6.35f, 6.82f, 7.25f, 0.42f, {0.28f, 0.13f, 0.05f, 0.0f}));
+            auto mGyroMid        = Detail::registerProcLodMesh(world, "Mesh::GyroMid",
+                Proc::createBeveledTorusLodChain(5.20f, 0.28f, 64u, 8u, true, {0.26f, 0.12f, 0.05f, 0.0f}));
+            auto mGyroInner      = Detail::registerProcLodMesh(world, "Mesh::GyroInner",
+                Proc::createPolygonalRingLodChain(24u, 3.68f, 3.98f, 0.28f, 0.04f, {0.24f, 0.11f, 0.045f, 0.0f}));
+            auto mGeodesicCage   = Detail::registerProcLodMesh(world, "Mesh::GeodesicCage",
+                Proc::createGeodesicFrameLodChain(2.92f, 0.075f, 1u, {0.24f, 0.11f, 0.045f, 0.0f}));
             auto mMerkaba        = Detail::registerProcMesh(world, "Mesh::Merkaba",
                 Proc::createStellatedOctahedron(1.92f, 1.0f));
             auto mDodecahedron   = Detail::registerProcMesh(world, "Mesh::Dodecahedron",
@@ -122,12 +141,12 @@ namespace LynnDemo {
                 Proc::createIcosahedron(0.82f, 0u, true));
             auto mCrystalPrism   = Detail::registerProcMesh(world, "Mesh::CrystalPrism",
                 Proc::createCrystalPrism(6u, 0.58f, 2.3f, 0.85f));
-            auto mHelixRibbon    = Detail::registerProcMesh(world, "Mesh::HelixRibbon",
-                Proc::createTwistedRibbon(3.35f, 25.5f, 2.5f, 0.58f, 0.16f, 112u));
-            auto mCrownHalo      = Detail::registerProcMesh(world, "Mesh::CrownHalo",
-                Proc::createBeveledTorus(5.8f, 0.22f, 64u, 8u, true));
-            auto mAltarGlowRing  = Detail::registerProcMesh(world, "Mesh::AltarGlowRing",
-                Proc::createPolygonalRing(16u, 2.45f, 2.75f, 0.16f, 0.02f));
+            auto mHelixRibbon    = Detail::registerProcLodMesh(world, "Mesh::HelixRibbon",
+                Proc::createTwistedRibbonLodChain(3.35f, 25.5f, 2.5f, 0.58f, 0.16f, 112u, {0.28f, 0.14f, 0.06f, 0.0f}));
+            auto mCrownHalo      = Detail::registerProcLodMesh(world, "Mesh::CrownHalo",
+                Proc::createBeveledTorusLodChain(5.8f, 0.22f, 64u, 8u, true, {0.24f, 0.11f, 0.045f, 0.0f}));
+            auto mAltarGlowRing  = Detail::registerProcLodMesh(world, "Mesh::AltarGlowRing",
+                Proc::createPolygonalRingLodChain(16u, 2.45f, 2.75f, 0.16f, 0.02f, {0.22f, 0.10f, 0.04f, 0.0f}));
             auto mFiligreePanel  = Detail::registerProcMesh(world, "Mesh::FiligreePanel",
                 Proc::createBeveledBox({2.65f, 4.35f, 0.025f}, 0.0f, 1u));
             auto mBeaconCrystal  = Detail::registerProcMesh(world, "Mesh::BeaconCrystal",

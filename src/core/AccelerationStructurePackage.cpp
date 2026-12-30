@@ -38,9 +38,18 @@ namespace Lynn::Core {
               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
               16u,
-              MAX_FRAMES_IN_FLIGHT) {
+              MAX_FRAMES_IN_FLIGHT),
+          meshLodRuntimeBuffer_(
+              std::max(1u, maxMeshes),
+              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+              16u,
+              MAX_FRAMES_IN_FLIGHT),
+          lodCountersBuffer_(8u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
 
         for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+            std::memset(lodCountersBuffer_.data(f), 0, sizeof(uint32_t) * 8u);
+            lodCountersSubmitted_[f] = false;
+
             blasScratchBuffers_[f] = std::make_shared<Buffer<uint8_t>>(
                 static_cast<uint32_t>(blasScratchBudget_),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -53,6 +62,22 @@ namespace Lynn::Core {
             LYNN_CHECK_VULKAN(
                 vkCreateQueryPool(vkDevice, &qp, nullptr, &compactionQueryPools_[f]),
                 "AccelerationStructurePackage", "vkCreateQueryPool(compaction)");
+        }
+
+        // Zero-initialize per-frame MeshLodRuntime buffers so hysteresis bit4 starts at 0 (uninitialized)
+        {
+            Command initCmd;
+            initCmd.begin();
+            for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+                vkCmdFillBuffer(initCmd.vkCommandBuffer, meshLodRuntimeBuffer_.getVkBuffer(f), 0u, VK_WHOLE_SIZE, 0u);
+            }
+            recordMemoryBarrier2(initCmd.vkCommandBuffer,
+                VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            initCmd.end();
+            initCmd.submit();
+            initCmd.waitForFence();
         }
 
         initTlasResources();
@@ -157,7 +182,9 @@ namespace Lynn::Core {
             .addStorageBuffer(2u, geometries.getGeometryInfoBuffer(), VK_SHADER_STAGE_COMPUTE_BIT)
             .addStorageBuffer(3u, pipeInfoBuffer, VK_SHADER_STAGE_COMPUTE_BIT)
             .addStorageBuffer(4u, tlasInstanceBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
-            .addPushConstantRange(VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(uint32_t))
+            .addStorageBuffer(5u, meshLodRuntimeBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
+            .addStorageBuffer(6u, lodCountersBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
+            .addPushConstantRange(VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(TlasBuildPushConstants))
             .build();
 
         tlasBuildPipe_.create(tlasBuildDescrSet_.getVkPipelineLayout(), ComputePipelineConfig{
@@ -482,27 +509,99 @@ namespace Lynn::Core {
         // Compaction copies are already executed and committed in processCompactionReadbacks()
     }
 
+    void AccelerationStructurePackage::processLodTelemetryReadback(uint32_t frameIndex) {
+        if (!lodCountersSubmitted_[frameIndex]) return;
+        const uint32_t* c = lodCountersBuffer_.data(frameIndex);
+        latestLodStats_.lodCounts[0]   = c[0];
+        latestLodStats_.lodCounts[1]   = c[1];
+        latestLodStats_.lodCounts[2]   = c[2];
+        latestLodStats_.lodCounts[3]   = c[3];
+        latestLodStats_.shadowOnlyCount = c[4];
+        latestLodStats_.culledCount     = c[5];
+        latestLodStats_.totalActive     = c[6];
+        lodCountersSubmitted_[frameIndex] = false;
+    }
+
+    void AccelerationStructurePackage::checkCameraLodDirty(
+        const glm::vec3& camPos,
+        float fovRadians,
+        const RayTracingConfig& rtCfg,
+        bool hasLodAssets) {
+        const bool cfgChanged =
+            (rtCfg.enableLod != lastEnableLod_) ||
+            (rtCfg.enableDistanceCulling != lastEnableCull_) ||
+            (std::abs(rtCfg.lodBias - lastLodBias_) > 1e-4f) ||
+            (std::abs(rtCfg.lodHysteresis - lastLodHyst_) > 1e-4f);
+
+        const bool camMoved =
+            hasLodAssets && (
+                (lastLodFovRad_ < 0.0f) ||
+                (glm::distance(camPos, lastLodCamPos_) > 0.12f) ||
+                (std::abs(fovRadians - lastLodFovRad_) > 0.008f));
+
+        if (cfgChanged || camMoved) {
+            lastLodCamPos_  = camPos;
+            lastLodFovRad_  = fovRadians;
+            lastEnableLod_  = rtCfg.enableLod;
+            lastEnableCull_ = rtCfg.enableDistanceCulling;
+            lastLodBias_    = rtCfg.lodBias;
+            lastLodHyst_    = rtCfg.lodHysteresis;
+            markTlasDirty();
+        }
+    }
+
+    std::string AccelerationStructurePackage::formatLodSummary() const {
+        const auto& s = latestLodStats_;
+        if (s.totalActive == 0u) return {};
+        return "LOD:[" + std::to_string(s.lodCounts[0]) + "/"
+                       + std::to_string(s.lodCounts[1]) + "/"
+                       + std::to_string(s.lodCounts[2]) + "/"
+                       + std::to_string(s.lodCounts[3])
+                       + " S:" + std::to_string(s.shadowOnlyCount)
+                       + " C:" + std::to_string(s.culledCount) + "]";
+    }
+
     void AccelerationStructurePackage::recordTlasBuild(
-        uint32_t frameIndex, uint32_t meshHighWater, const Command& cmd) {
+        uint32_t frameIndex, uint32_t meshHighWater,
+        const glm::vec3& camPos, float fovRadians,
+        const RayTracingConfig& rtCfg, const Command& cmd) {
         const bool mustBuild = (!tlasInitialized_[frameIndex]) || (tlasDirtyFrames_ > 0u);
         if (!mustBuild) return;
 
         const uint32_t clampedCount = std::min(meshHighWater, maxMeshes_);
 
+        // Reset this frame's retired counter slot on CPU BEFORE vkQueueSubmit (zero GPU stall)
+        std::memset(lodCountersBuffer_.data(frameIndex), 0, sizeof(uint32_t) * 8u);
+
         if (clampedCount > 0u) {
+            const float fovTan = 2.0f * std::tan(std::clamp(fovRadians, 0.05f, 3.0f) * 0.5f);
+            TlasBuildPushConstants pc{};
+            pc.camPosAndFovTan = glm::vec4(camPos, fovTan);
+            pc.meshHighWater   = clampedCount;
+            pc.globalLodScale  = std::exp2(std::clamp(rtCfg.lodBias, -4.0f, 4.0f));
+            pc.hysteresis      = std::clamp(rtCfg.lodHysteresis, 0.0f, 0.35f);
+            pc.flags           = (rtCfg.enableLod ? 1u : 0u) | (rtCfg.enableDistanceCulling ? 2u : 0u);
+
             vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, tlasBuildPipe_.getVkPipeline());
             vkCmdPushConstants(cmd.vkCommandBuffer, tlasBuildDescrSet_.getVkPipelineLayout(),
-                VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(uint32_t), &clampedCount);
+                VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(TlasBuildPushConstants), &pc);
             const VkDescriptorSet ds = tlasBuildDescrSet_.getVkDescriptorSet(frameIndex);
             vkCmdBindDescriptorSets(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                 tlasBuildDescrSet_.getVkPipelineLayout(), 0u, 1u, &ds, 0u, nullptr);
             vkCmdDispatch(cmd.vkCommandBuffer, (clampedCount + 63u) / 64u, 1u, 1u);
 
+            // Synchronize tlasInstanceBuffer -> AS Build, meshLodRuntimeBuffer -> RT Shaders, lodCounters -> Host readback
             recordMemoryBarrier2(cmd.vkCommandBuffer,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT);
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+                VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                VK_ACCESS_2_SHADER_READ_BIT |
+                VK_ACCESS_2_HOST_READ_BIT);
+
+            lodCountersSubmitted_[frameIndex] = true;
         }
 
         VkAccelerationStructureGeometryInstancesDataKHR instData{};

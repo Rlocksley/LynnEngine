@@ -17,6 +17,7 @@
 #include "component/Material.hpp"
 #include "component/Light.hpp"
 #include "component/Mesh.hpp"
+#include "component/LodSettings.hpp"
 #include "component/InputState.hpp"
 #include "modul/EcsRequestPhaseModule.hpp"
 #include "modul/TransformModule.hpp"
@@ -68,12 +69,14 @@ namespace Lynn {
         App& loadModel(const std::string& prefabName,
                        const std::string& modelPath,
                        const std::string& defaultPipeName = "MeshPipe::Basic",
-                       bool normalizeToUnitSize = false);
+                       bool normalizeToUnitSize = false,
+                       bool autoGenerateLods = false);
 
         App& registerModelGeometry(const std::string& geometryName,
                                    const std::string& modelPath,
                                    bool normalizeToUnitSize = false,
-                                   bool allowBlasUpdate = false);
+                                   bool allowBlasUpdate = false,
+                                   bool autoGenerateLods = false);
 
         // ---- ECS Configuration ----
         App& threads(uint32_t count);
