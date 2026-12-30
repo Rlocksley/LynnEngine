@@ -41,7 +41,14 @@ namespace Lynn::Core {
     };
 
     static_assert(sizeof(Mesh) == 112);
-    static_assert(offsetof(MeshInstance, id) == 112);
-    static_assert(sizeof(MeshInstance) == 128);
+    static_assert(offsetof(Mesh, transformId)      == 80);
+    static_assert(offsetof(Mesh, pipelineId)       == 84);
+    static_assert(offsetof(Mesh, geometryInfoId)   == 88);
+    static_assert(offsetof(Mesh, valid)            == 92);
+    static_assert(offsetof(Mesh, localTransformId) == 96);
+    static_assert(offsetof(Mesh, flags)            == 100);
+    static_assert(offsetof(Mesh, visibilityMask)   == 104);
+    static_assert(offsetof(MeshInstance, id)       == 112);
+    static_assert(sizeof(MeshInstance)             == 128);
 
 } // namespace Lynn::Core

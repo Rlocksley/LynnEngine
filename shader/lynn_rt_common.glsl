@@ -67,14 +67,12 @@ struct GeometryInfo {
 }; // 64 B
 
 struct Transform {
-    mat4  model;
-    mat4  invModel;
-    vec3  position;
-    float scaleMax;
-    vec4  rotation;
-    vec3  scale;
-    uint  _pad0;
-}; // 176 B
+    mat4 model;
+    mat4 normal;
+    vec4 scale;
+    vec4 rotation;
+    vec4 position;
+}; // 176 B (matches C++ Lynn::Core::Transform)
 
 struct Material {
     uvec4 textureIds;       // x=albedo, y=normal, z=roughness, w=metallic
@@ -89,15 +87,15 @@ struct Material {
 
 struct Mesh {
     Material material;
-    uint     transformId;
-    uint     localTransformId;
-    uint     pipeId;
-    uint     geometryInfoId;
-    uint     flags;
-    uint     visibilityMask;
-    uint     valid;
-    uint     _pad0;
-}; // 112 B
+    uint     transformId;      // offset 80
+    uint     pipeId;           // offset 84
+    uint     geometryInfoId;   // offset 88
+    uint     valid;            // offset 92
+    uint     localTransformId; // offset 96
+    uint     flags;            // offset 100
+    uint     visibilityMask;   // offset 104
+    uint     _pad0;            // offset 108
+}; // 112 B (matches C++ Lynn::Core::Mesh)
 
 struct Light {
     vec4 colorIntensity; // rgb=color, a=intensity

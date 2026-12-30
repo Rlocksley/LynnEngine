@@ -16,15 +16,15 @@ struct Material {
 
 struct Mesh {
     Material material;
-    uint     transformId;
-    uint     localTransformId;
-    uint     pipeId;
-    uint     geometryInfoId;
-    uint     flags;
-    uint     visibilityMask;
-    uint     valid;
-    uint     _pad0;
-}; // 112 B
+    uint     transformId;      // offset 80
+    uint     pipeId;           // offset 84
+    uint     geometryInfoId;   // offset 88
+    uint     valid;            // offset 92
+    uint     localTransformId; // offset 96
+    uint     flags;            // offset 100
+    uint     visibilityMask;   // offset 104
+    uint     _pad0;            // offset 108
+}; // 112 B (matches C++ Lynn::Core::Mesh)
 
 struct MeshInstance {
     Mesh mesh;
