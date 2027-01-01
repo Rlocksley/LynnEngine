@@ -5,25 +5,120 @@ namespace Lynn::Core {
 
     void createDevice() {
         const float priority = 1.0f;
-        VkDeviceQueueCreateInfo queueInfo{};
-        queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        queueInfo.queueFamilyIndex = queueFamilyIndex;
-        queueInfo.queueCount = 1u;
-        queueInfo.pQueuePriorities = &priority;
+
+        // Collect unique queue families (Graphics, Dedicated Transfer DMA, Dedicated Async Compute)
+        std::vector<uint32_t> uniqueFamilies;
+        auto addUnique = [&](uint32_t fam) {
+            if (std::find(uniqueFamilies.begin(), uniqueFamilies.end(), fam) == uniqueFamilies.end()) {
+                uniqueFamilies.push_back(fam);
+            }
+        };
+        addUnique(queueFamilyIndex);
+        addUnique(transferQueueFamilyIndex);
+        addUnique(computeQueueFamilyIndex);
+
+        std::vector<VkDeviceQueueCreateInfo> queueInfos;
+        queueInfos.reserve(uniqueFamilies.size());
+        for (uint32_t fam : uniqueFamilies) {
+            VkDeviceQueueCreateInfo qi{};
+            qi.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qi.queueFamilyIndex = fam;
+            qi.queueCount       = 1u;
+            qi.pQueuePriorities = &priority;
+            queueInfos.push_back(qi);
+        }
 
         std::vector<const char*> enabledExtensions = requiredDeviceExtensions;
         if (supportsPipelineLibrary) {
             enabledExtensions.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
         }
+#ifdef VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME
+        if (supportsPipelineLibraryGroupHandles) {
+            enabledExtensions.push_back(VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME);
+        }
+#endif
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+        if (supportsMemoryBudget) {
+            enabledExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        }
+#endif
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+        if (supportsMemoryPriority) {
+            enabledExtensions.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+        }
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+        if (supportsPageableDeviceLocalMemory) {
+            enabledExtensions.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME);
+        }
+#endif
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        if (supportsHostImageCopy) {
+            enabledExtensions.push_back(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
+        }
+#endif
+#ifdef VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME
+        if (supportsCopyMemoryIndirect) {
+            enabledExtensions.push_back(VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME);
+        }
+#endif
 
         VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV serFeat{};
         serFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
         serFeat.rayTracingInvocationReorder = VK_TRUE;
 
+        void* tail = &serFeat;
+
+#ifdef VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME
+        VkPhysicalDeviceMemoryPriorityFeaturesEXT memPrioFeat{};
+        memPrioFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT;
+        memPrioFeat.memoryPriority = VK_TRUE;
+        if (supportsMemoryPriority) {
+            memPrioFeat.pNext = tail;
+            tail = &memPrioFeat;
+        }
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+        VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageableFeat{};
+        pageableFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT;
+        pageableFeat.pageableDeviceLocalMemory = VK_TRUE;
+        if (supportsPageableDeviceLocalMemory) {
+            pageableFeat.pNext = tail;
+            tail = &pageableFeat;
+        }
+#endif
+#ifdef VK_EXT_PIPELINE_LIBRARY_GROUP_HANDLES_EXTENSION_NAME
+        VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT pipeLibHandlesFeat{};
+        pipeLibHandlesFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_LIBRARY_GROUP_HANDLES_FEATURES_EXT;
+        pipeLibHandlesFeat.pipelineLibraryGroupHandles = VK_TRUE;
+        if (supportsPipelineLibraryGroupHandles) {
+            pipeLibHandlesFeat.pNext = tail;
+            tail = &pipeLibHandlesFeat;
+        }
+#endif
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        VkPhysicalDeviceHostImageCopyFeaturesEXT hostImgCopyFeat{};
+        hostImgCopyFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_IMAGE_COPY_FEATURES_EXT;
+        hostImgCopyFeat.hostImageCopy = VK_TRUE;
+        if (supportsHostImageCopy) {
+            hostImgCopyFeat.pNext = tail;
+            tail = &hostImgCopyFeat;
+        }
+#endif
+#ifdef VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME
+        VkPhysicalDeviceCopyMemoryIndirectFeaturesKHR copyMemIndirectFeat{};
+        copyMemIndirectFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COPY_MEMORY_INDIRECT_FEATURES_KHR;
+        copyMemIndirectFeat.indirectMemoryCopy = VK_TRUE;
+        if (supportsCopyMemoryIndirect) {
+            copyMemIndirectFeat.pNext = tail;
+            tail = &copyMemIndirectFeat;
+        }
+#endif
+
         VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV ptlasFeat{};
         ptlasFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV;
         ptlasFeat.partitionedAccelerationStructure = VK_TRUE;
-        ptlasFeat.pNext = &serFeat;
+        ptlasFeat.pNext = tail;
 
         VkPhysicalDeviceClusterAccelerationStructureFeaturesNV clasFeat{};
         clasFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV;
@@ -85,8 +180,8 @@ namespace Lynn::Core {
         VkDeviceCreateInfo createInfo{};
         createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         createInfo.pNext = &feat2;
-        createInfo.queueCreateInfoCount = 1u;
-        createInfo.pQueueCreateInfos = &queueInfo;
+        createInfo.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+        createInfo.pQueueCreateInfos = queueInfos.data();
         createInfo.enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size());
         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
 
@@ -96,19 +191,47 @@ namespace Lynn::Core {
 
         auto loadProc = [](auto& fn, const char* name) {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(vkDevice, name));
-            LYNN_ASSERT(fn != nullptr, "Device", "loadProc", std::string("Missing KHR RT proc: ") + name);
+            LYNN_ASSERT(fn != nullptr, "Device", "loadProc", std::string("Missing required proc: ") + name);
+        };
+        auto loadOptionalProc = [](auto& fn, const char* name) {
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(vkDevice, name));
         };
 
-        loadProc(rtProcs.vkCreateRayTracingPipelinesKHR,                   "vkCreateRayTracingPipelinesKHR");
-        loadProc(rtProcs.vkGetRayTracingShaderGroupHandlesKHR,             "vkGetRayTracingShaderGroupHandlesKHR");
-        loadProc(rtProcs.vkCmdTraceRaysKHR,                                "vkCmdTraceRaysKHR");
-        loadProc(rtProcs.vkGetClusterAccelerationStructureBuildSizesNV,    "vkGetClusterAccelerationStructureBuildSizesNV");
-        loadProc(rtProcs.vkCmdBuildClusterAccelerationStructureIndirectNV, "vkCmdBuildClusterAccelerationStructureIndirectNV");
+        loadProc(rtProcs.vkCreateRayTracingPipelinesKHR,                     "vkCreateRayTracingPipelinesKHR");
+        loadProc(rtProcs.vkGetRayTracingShaderGroupHandlesKHR,               "vkGetRayTracingShaderGroupHandlesKHR");
+        loadProc(rtProcs.vkCmdTraceRaysKHR,                                  "vkCmdTraceRaysKHR");
+        loadProc(rtProcs.vkGetClusterAccelerationStructureBuildSizesNV,      "vkGetClusterAccelerationStructureBuildSizesNV");
+        loadProc(rtProcs.vkCmdBuildClusterAccelerationStructureIndirectNV,   "vkCmdBuildClusterAccelerationStructureIndirectNV");
         loadProc(rtProcs.vkGetPartitionedAccelerationStructuresBuildSizesNV, "vkGetPartitionedAccelerationStructuresBuildSizesNV");
-        loadProc(rtProcs.vkCmdBuildPartitionedAccelerationStructuresNV,    "vkCmdBuildPartitionedAccelerationStructuresNV");
+        loadProc(rtProcs.vkCmdBuildPartitionedAccelerationStructuresNV,      "vkCmdBuildPartitionedAccelerationStructuresNV");
+
+#ifdef VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME
+        if (supportsHostImageCopy) {
+            loadOptionalProc(rtProcs.vkCopyMemoryToImageEXT,     "vkCopyMemoryToImageEXT");
+            loadOptionalProc(rtProcs.vkTransitionImageLayoutEXT, "vkTransitionImageLayoutEXT");
+            if (!rtProcs.vkCopyMemoryToImageEXT || !rtProcs.vkTransitionImageLayoutEXT) {
+                supportsHostImageCopy = false;
+            }
+        }
+#endif
+#ifdef VK_KHR_COPY_MEMORY_INDIRECT_EXTENSION_NAME
+        if (supportsCopyMemoryIndirect) {
+            loadOptionalProc(rtProcs.vkCmdCopyMemoryIndirectKHR, "vkCmdCopyMemoryIndirectKHR");
+            if (!rtProcs.vkCmdCopyMemoryIndirectKHR) {
+                supportsCopyMemoryIndirect = false;
+            }
+        }
+#endif
+#ifdef VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME
+        if (supportsPageableDeviceLocalMemory) {
+            loadOptionalProc(rtProcs.vkSetDeviceMemoryPriorityEXT, "vkSetDeviceMemoryPriorityEXT");
+        }
+#endif
 
         #ifdef LYNN_DEBUG
-        LYNN_LOGI("Device", "created", "Vulkan 1.3 + CLAS + PTLAS + SER + PositionFetch procs loaded");
+        LYNN_LOGI("Device", "created",
+            "Vulkan 1.3 + MultiQueue(" + std::to_string(uniqueFamilies.size()) +
+            ") + CLAS + PTLAS + SER + PositionFetch + Streaming Extensions loaded");
         #endif
     }
 

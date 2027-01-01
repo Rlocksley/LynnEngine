@@ -4,8 +4,18 @@
 
 namespace Lynn::Core {
 
+    enum class QueueRole : uint8_t {
+        Graphics     = 0,
+        Transfer     = 1,
+        AsyncCompute = 2
+    };
+
     inline VkPhysicalDevice vkPhysicalDevice{VK_NULL_HANDLE};
-    inline uint32_t queueFamilyIndex{UINT32_MAX};
+    inline uint32_t queueFamilyIndex{UINT32_MAX};          // Graphics + Compute + Present
+    inline uint32_t transferQueueFamilyIndex{UINT32_MAX};  // Dedicated DMA Transfer (or fallback to graphics)
+    inline uint32_t computeQueueFamilyIndex{UINT32_MAX};   // Dedicated Async Compute (or fallback to graphics)
+    inline bool     hasDedicatedTransferQueue{false};
+    inline bool     hasDedicatedComputeQueue{false};
 
     inline VkSurfaceFormatKHR vkSurfaceFormatKHR{};
     inline VkPresentModeKHR   vkPresentModeKHR{VK_PRESENT_MODE_FIFO_KHR};
@@ -20,7 +30,17 @@ namespace Lynn::Core {
     inline VkPhysicalDevicePartitionedAccelerationStructurePropertiesNV ptlasProps{};
     inline VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV serProps{};
 
+    // Verified optional AAA streaming extensions (detected per physical device)
     inline bool supportsPipelineLibrary{false};
+    inline bool supportsPipelineLibraryGroupHandles{false};
+    inline bool supportsMemoryBudget{false};
+    inline bool supportsMemoryPriority{false};
+    inline bool supportsPageableDeviceLocalMemory{false};
+    inline bool supportsHostImageCopy{false};
+    inline bool supportsCopyMemoryIndirect{false};
+
+    // Runtime-clamped spatial PTLAS partition count (up to 256 static spatial cells + HLOD + Dynamic + Skeleton)
+    inline uint32_t effectiveSpatialPtlasPartitions{64u};
 
     inline const std::vector<const char*> requiredDeviceExtensions = {
         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
@@ -34,6 +54,15 @@ namespace Lynn::Core {
         VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
     };
+
+    inline uint32_t getQueueFamilyForRole(QueueRole role) noexcept {
+        switch (role) {
+            case QueueRole::Transfer:     return transferQueueFamilyIndex;
+            case QueueRole::AsyncCompute: return computeQueueFamilyIndex;
+            case QueueRole::Graphics:
+            default:                      return queueFamilyIndex;
+        }
+    }
 
     void pickPhysicalDevice();
     void refreshSurfaceState();

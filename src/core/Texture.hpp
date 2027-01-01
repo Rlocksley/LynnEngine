@@ -33,6 +33,9 @@ namespace Lynn::Core {
                                         VkSamplerAddressMode addrV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
                                         bool genMips = true);
 
+        // Box-filter downsamples RGBA8 / RGBA16F texture to <= maxDim (e.g. 64x64) for instant Tier 5 mip-tail residency.
+        static TextureCpu buildLowMipTail(const TextureCpu& src, uint32_t maxDim = 64u);
+
         static uint32_t bytesPerPixel(VkFormat fmt) {
             switch (fmt) {
                 case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -74,6 +77,7 @@ namespace Lynn::Core {
         VmaAllocation vmaAllocation{VK_NULL_HANDLE};
         VkImageView vkImageView{VK_NULL_HANDLE};
         VkSampler vkSampler{VK_NULL_HANDLE};
+        bool     hostTransferEnabled{false};
         TextureParameters parameters{};
 
         Texture() = default;
@@ -85,6 +89,9 @@ namespace Lynn::Core {
         Texture(const Texture&) = delete;
         Texture& operator=(const Texture&) = delete;
 
+        // Direct CPU->GPU upload via VK_EXT_host_image_copy (zero staging buffer, zero queue submit).
+        // Returns true if uploaded on host; returns false if caller should fall back to recordCopy().
+        bool tryUploadHostImageCopy(const void* pixels, size_t byteSize) const;
         void recordCopy(VkCommandBuffer cmd, VkBuffer srcBuffer, VkDeviceSize srcOffset = 0u) const;
         void destroy();
     };

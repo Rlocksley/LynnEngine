@@ -57,16 +57,18 @@ namespace Lynn::Core {
         static_assert(sizeof(DeformGatherPush) == 32);
 
         struct PtlasBuildPush {
-            glm::vec4 camPosAndFovTan{0.0f, 0.0f, 5.0f, 1.4f};
-            uint64_t  writeInstBaseAddr{0u};
-            uint32_t  meshHighWater{0u};
-            uint32_t  maxWriteInstances{0u};
-            float     globalLodScale{1.0f};
-            uint32_t  flags{7u};
-            uint32_t  _pad0{0u};
-            uint32_t  _pad1{0u};
+            glm::vec4  camPosAndFovTan{0.0f, 0.0f, 5.0f, 1.4f};
+            uint64_t   writeInstBaseAddr{0u};
+            uint32_t   meshHighWater{0u};
+            uint32_t   maxWriteInstances{0u};
+            float      globalLodScale{1.0f};
+            uint32_t   flags{15u};
+            uint32_t   _pad0{0u};
+            uint32_t   _pad1{0u};
+            glm::uvec4 dirtyStaticMask0{0xFFFFFFFFu};
+            glm::uvec4 dirtyStaticMask1{0xFFFFFFFFu};
         };
-        static_assert(sizeof(PtlasBuildPush) == 48);
+        static_assert(sizeof(PtlasBuildPush) == 80);
 
         void recordBarrier2(
             VkCommandBuffer cmd,
@@ -179,6 +181,9 @@ namespace Lynn::Core {
                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT),
           latestActiveDeformBits_(std::max(1u, (std::max(1u, maxGeometryInfos) + 31u) / 32u), 0u) {
 
+        for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+            dirtyStaticMask_[f].fill(0xFFFFFFFFu);
+        }
         initClasAndPtlasResources();
         createComputePipelines(transforms, meshes, geometries, pipeInfoBuffer, skeletonMatrixBuffer);
     }
@@ -1311,9 +1316,21 @@ namespace Lynn::Core {
         const bool needBuild = (ptlasDirtyFrames_ > 0u) || !ptlasInitialized_[frameIndex];
         if (!needBuild) return;
 
-        const uint32_t prevFrame = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
-        const bool hasPrevPtlas  = ptlasInitialized_[prevFrame];
-        const bool includeStatic = (!ptlasInitialized_[frameIndex]) || (!hasPrevPtlas) || (staticPtlasDirtyFrames_ > 0u);
+        const uint32_t prevFrame   = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
+        const bool hasPrevPtlas    = ptlasInitialized_[prevFrame];
+        const bool fullStatic      = (!ptlasInitialized_[frameIndex]) || (!hasPrevPtlas) || (staticPtlasDirtyFrames_ > 0u);
+        const bool includeHlod     = fullStatic || (hlodDirtyFrames_ > 0u);
+
+        std::array<uint32_t, 8u> mask = dirtyStaticMask_[frameIndex];
+        if (fullStatic) {
+            mask.fill(0xFFFFFFFFu);
+        }
+        uint32_t dirtyPartCount = 0u;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            uint32_t v = mask[w];
+            while (v) { v &= (v - 1u); ++dirtyPartCount; }
+        }
+        latestLodStats_.lastDirtyStaticPartitions = dirtyPartCount;
 
         // 1. Zero PTLAS indirect command buffer + telemetry + active deform bitmask
         vkCmdFillBuffer(cmd.vkCommandBuffer, ptlasIndirectCmdBuffer_.getVkBuffer(frameIndex), 0u, VK_WHOLE_SIZE, 0u);
@@ -1328,7 +1345,7 @@ namespace Lynn::Core {
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT);
 
-        // 2. Dispatch ptlas_build_instances.comp (skips static partitions when includeStatic==false!)
+        // 2. Dispatch ptlas_build_instances.comp (skips every clean spatial static & HLOD partition!)
         if (meshHighWater > 0u) {
             const float fovTan = 2.0f * std::tan(std::clamp(fovRadians, 0.05f, 3.0f) * 0.5f);
             PtlasBuildPush pc{};
@@ -1339,7 +1356,10 @@ namespace Lynn::Core {
             pc.globalLodScale    = std::exp2(std::clamp(rtCfg.lodBias, -3.0f, 3.0f));
             pc.flags             = (rtCfg.enableLod ? 1u : 0u) |
                                    (rtCfg.enableDistanceCulling ? 2u : 0u) |
-                                   (includeStatic ? 4u : 0u);
+                                   (fullStatic ? 4u : 0u) |
+                                   (includeHlod ? 8u : 0u);
+            pc.dirtyStaticMask0  = glm::uvec4(mask[0], mask[1], mask[2], mask[3]);
+            pc.dirtyStaticMask1  = glm::uvec4(mask[4], mask[5], mask[6], mask[7]);
 
             const VkDescriptorSet ds = ptlasBuildDescrSet_.getVkDescriptorSet(frameIndex);
             vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, ptlasBuildPipe_.getVkPipeline());
@@ -1362,11 +1382,11 @@ namespace Lynn::Core {
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT);
 
         // 4. Execute vkCmdBuildPartitionedAccelerationStructuresNV!
-        //    When hasPrevPtlas && !includeStatic, unchanged static partitions [0..63] are preserved verbatim!
+        //    When hasPrevPtlas && !fullStatic, ALL clean spatial partitions are preserved verbatim in hardware!
         VkBuildPartitionedAccelerationStructureInfoNV buildInfo{};
         buildInfo.sType                        = VK_STRUCTURE_TYPE_BUILD_PARTITIONED_ACCELERATION_STRUCTURE_INFO_NV;
         buildInfo.input                        = ptlasInputTemplate_;
-        buildInfo.srcAccelerationStructureData = (hasPrevPtlas && !includeStatic) ? ptlasBuffers_[prevFrame].address : 0u;
+        buildInfo.srcAccelerationStructureData = (hasPrevPtlas && !fullStatic) ? ptlasBuffers_[prevFrame].address : 0u;
         buildInfo.dstAccelerationStructureData = ptlasBuffers_[frameIndex].address;
         buildInfo.scratchData                  = ptlasScratch_[frameIndex].address;
         buildInfo.srcInfos                     = ptlasIndirectCmdBuffer_.getVkDeviceAddress(frameIndex);
@@ -1375,8 +1395,10 @@ namespace Lynn::Core {
         rtProcs.vkCmdBuildPartitionedAccelerationStructuresNV(cmd.vkCommandBuffer, &buildInfo);
 
         ptlasInitialized_[frameIndex] = true;
+        dirtyStaticMask_[frameIndex].fill(0u);
         if (ptlasDirtyFrames_ > 0u)       --ptlasDirtyFrames_;
         if (staticPtlasDirtyFrames_ > 0u) --staticPtlasDirtyFrames_;
+        if (hlodDirtyFrames_ > 0u)        --hlodDirtyFrames_;
     }
 
     std::string ClasPtlasPackage::formatLodSummary() const {

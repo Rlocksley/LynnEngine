@@ -7,6 +7,7 @@
 #include "component/TransformGpu.hpp"
 #include "component/Static.hpp"
 #include "component/LodSettings.hpp"
+#include "component/StreamVisibilityTypes.hpp"
 #include "instance/MeshInstance.hpp"
 
 // ============================================================================
@@ -198,6 +199,16 @@ namespace Lynn {
                                     (lodCfg.neverCull  ? static_cast<uint8_t>(Core::MESH_LOD_FLAG_NEVER_CULL)  : 0u);
                                 const uint32_t lodClamp = Core::packMeshLodClampAndFlags(lodCfg.minLod, lodCfg.maxLod, lodFlags);
 
+                                bool visible = !entity.has<Component::MeshHidden>() && !skelOwner.has<Component::MeshHidden>();
+                                uint8_t visMask = meshes[i].visibilityMask;
+                                if (const auto* sv = entity.try_get<Component::StreamVisibility>()) {
+                                    visible = visible && sv->visible;
+                                    if (sv->maskOverride != 0u) visMask = sv->maskOverride;
+                                } else if (const auto* psv = skelOwner.try_get<Component::StreamVisibility>()) {
+                                    visible = visible && psv->visible;
+                                    if (psv->maskOverride != 0u) visMask = psv->maskOverride;
+                                }
+
                                 requests.push_back(EcsRequest::CreateSkeletonMesh{
                                     skelOwner.id(),
                                     entity.id(),
@@ -206,11 +217,12 @@ namespace Lynn {
                                     EcsRequest::MaterialData{materials[i]},
                                     meshes[i].nodeIndex,
                                     flags,
-                                    meshes[i].visibilityMask,
+                                    visMask,
                                     lodClamp,
                                     lodCfg.lodBias,
                                     lodCfg.cullScreenRadius,
-                                    lodCfg.shadowCullScale
+                                    lodCfg.shadowCullScale,
+                                    static_cast<uint8_t>(visible ? 1u : 0u)
                                 });
                                 entity.remove<Component::SkeletonMeshGpuDirty>();
                             }

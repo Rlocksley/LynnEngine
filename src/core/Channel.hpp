@@ -78,8 +78,17 @@ namespace Lynn {
             float           lodBias{0.0f};
             float           cullScreenRadius{-1.0f};
             float           shadowCullScale{0.35f};
+            uint32_t        spatialPartition{UINT32_MAX}; // UINT32_MAX = auto spatial/dynamic assignment
+            uint8_t         visible{1u};                  // 1 = visible, 0 = MeshHidden warm slot
         };
         struct DestroyMesh { flecs::entity_t entity{0u}; };
+
+        // Compact 16-byte warm-slot visibility toggle (O(1) PTLAS + skinning/deform skip, zero VMA churn)
+        struct SetMeshVisibility {
+            flecs::entity_t entity{0u};
+            uint8_t         visible{1u};
+            uint8_t         visibilityMaskOverride{0u}; // 0 = keep current mask
+        };
 
         // ---- Skeleton & Skinned/Rigid-Attached SkeletonMesh Requests (1:1 LuEngine Parity) ----
         struct UpdateSkeletonPose {
@@ -119,6 +128,7 @@ namespace Lynn {
             float           lodBias{0.0f};
             float           cullScreenRadius{-1.0f};
             float           shadowCullScale{0.35f};
+            uint8_t         visible{1u};
         };
         struct DestroySkeletonMesh { flecs::entity_t entity{0u}; };
 
@@ -138,11 +148,31 @@ namespace Lynn {
             glm::vec4 screenThresholds{0.18f, 0.08f, 0.03f, 0.004f};
             bool allowBlasUpdate{false};
         };
+        // Pre-built Cluster-DAG constructed off the Render Thread (on StreamingJobPool or ECS thread)
+        struct RegisterMeshClusterDag {
+            flecs::entity_t          entity{0u};
+            Shape::MeshClusterDagCpu dag{};
+            bool                     allowBlasUpdate{false};
+            float                    cullScreenRadius{0.0f};
+        };
         struct UnregisterMeshGeometry { flecs::entity_t entity{0u}; };
 
         struct RegisterTexture {
             flecs::entity_t entity{0u};
             Core::TextureCpu texture{};
+        };
+        struct RegisterStreamedTexture {
+            flecs::entity_t  entity{0u};
+            Core::TextureCpu texture{};
+            uint32_t         lowMipMaxDim{64u};
+        };
+        struct TouchStreamedTexture {
+            flecs::entity_t entity{0u};
+            uint8_t         wantHighRes{1u};
+        };
+        struct SetStreamingVramBudgets {
+            uint64_t textureBudgetBytes{0u}; // 0 = unchanged
+            uint64_t clasBudgetBytes{0u};    // 0 = unchanged
         };
         struct UnregisterTexture { flecs::entity_t entity{0u}; };
 
@@ -180,15 +210,15 @@ namespace Lynn {
         using EcsRequest = std::variant<
             CreateTransform, DestroyTransform,
             CreateMeshTransform, DestroyMeshTransform,
-            CreateMesh, DestroyMesh,
+            CreateMesh, DestroyMesh, SetMeshVisibility,
             RegisterSkeletonAsset, UnregisterSkeletonAsset,
             RegisterSkeletonGeometry, UnregisterSkeletonGeometry,
             CreateSkeleton, DestroySkeleton,
             CreateSkeletonMesh, DestroySkeletonMesh,
             CreateLight, DestroyLight,
             UpdateCamera,
-            RegisterMeshGeometry, RegisterMeshGeometryLod, UnregisterMeshGeometry,
-            RegisterTexture, UnregisterTexture,
+            RegisterMeshGeometry, RegisterMeshGeometryLod, RegisterMeshClusterDag, UnregisterMeshGeometry,
+            RegisterTexture, RegisterStreamedTexture, TouchStreamedTexture, SetStreamingVramBudgets, UnregisterTexture,
             RegisterMeshPipe, UnregisterMeshPipe,
             RegisterDeformPipe, UnregisterDeformPipe,
             AttachDeformer, UpdateDeformAuxData, DetachDeformer,

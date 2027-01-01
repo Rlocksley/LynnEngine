@@ -88,7 +88,7 @@ void main() {
     if (idx >= pc.meshHighWater) return;
 
     Mesh m = meshes[idx];
-    if (m.valid == 0u) return;
+    if (m.valid == 0u || (m.flags & MESH_FLAG_HIDDEN) != 0u) return;
 
     // Only process skinned SkeletonMeshes (boneNodeIndex == INVALID_INDEX).
     // Rigid bone attachments (boneNodeIndex != INVALID_INDEX) use static CLAS + GPU matrix mul with ZERO skinning!

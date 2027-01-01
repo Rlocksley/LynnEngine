@@ -1,0 +1,16 @@
+#version 460
+#include "lynn_rt_common.glsl"
+
+hitAttributeEXT vec2 attribs;
+
+// Pure Ray-Traced Physics Debug Any-Hit Shader:
+// Discards interior fragments of debug collider cages so ONLY razor-sharp wireframe edges render
+// over the real ray-traced 3D world with zero solid occlusion!
+void main() {
+    vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
+    float edgeDist = min(bary.x, min(bary.y, bary.z));
+    float edgeWidth = clamp(0.04 + 0.002 * gl_HitTEXT, 0.03, 0.14);
+    if (edgeDist > edgeWidth) {
+        ignoreIntersectionEXT;
+    }
+}

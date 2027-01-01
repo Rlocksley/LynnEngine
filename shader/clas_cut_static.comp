@@ -58,7 +58,7 @@ void main() {
     meshBlasSlot[idx] = INVALID_INDEX;
 
     Mesh m = meshes[idx];
-    if (m.valid == 0u) return;
+    if (m.valid == 0u || (m.flags & MESH_FLAG_HIDDEN) != 0u) return;
 
     // Skip deformable meshes & skinned skeleton meshes (handled by DeformPackage / SkeletonPackage dynamic ring!)
     if ((m.flags & MESH_FLAG_DEFORMABLE) != 0u) return;

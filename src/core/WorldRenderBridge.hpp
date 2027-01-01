@@ -102,6 +102,7 @@ namespace Lynn {
         }
 
         struct InputRoutingState {
+            std::atomic<WorldRenderBridge*> activeBridge{nullptr};
             std::atomic<WorldRenderBridge*> gameBridge{nullptr};
             std::atomic<WorldRenderBridge*> loadingBridge{nullptr};
         };
@@ -118,10 +119,16 @@ namespace Lynn {
             gThreadAnimationLibrary = bridge ? &bridge->animationLibrary : nullptr;
         }
 
+        inline void SetActiveInputBridge(WorldRenderBridge* active) {
+            auto& st = GetInputRoutingState();
+            st.activeBridge.store(active, std::memory_order_release);
+        }
+
         inline void SetInputRoutingBridges(WorldRenderBridge* game, WorldRenderBridge* loading = nullptr) {
             auto& st = GetInputRoutingState();
             st.gameBridge.store(game, std::memory_order_release);
             st.loadingBridge.store(loading, std::memory_order_release);
+            st.activeBridge.store(game, std::memory_order_release);
             gDefaultChannel.store(game ? &game->channel : nullptr, std::memory_order_release);
             gDefaultInputChannel.store(game ? &game->inputChannel : nullptr, std::memory_order_release);
             gDefaultAnimationLibrary.store(game ? &game->animationLibrary : nullptr, std::memory_order_release);
@@ -129,6 +136,9 @@ namespace Lynn {
 
         inline InputChannel& GetActiveInputChannel() {
             const auto& st = GetInputRoutingState();
+            if (WorldRenderBridge* explicitActive = st.activeBridge.load(std::memory_order_acquire)) {
+                return explicitActive->inputChannel;
+            }
             const RenderMode mode = GetRenderMode().load(std::memory_order_acquire);
             WorldRenderBridge* target = (mode == RenderMode::Loading)
                 ? st.loadingBridge.load(std::memory_order_acquire)

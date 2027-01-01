@@ -5,6 +5,12 @@
 #include "Renderer.hpp"
 #include "RenderSceneConfig.hpp"
 #include "WorldRenderBridge.hpp"
+#include "WorldSlot.hpp"
+#include "TransitionState.hpp"
+#include "LoadingProgress.hpp"
+#include "LevelScope.hpp"
+#include "LevelTransition.hpp"
+#include "StreamingJobPool.hpp"
 #include "ResourceHelpers.hpp"
 #include "ModelLoader.hpp"
 #include "PipelineConfig.hpp"
@@ -21,6 +27,9 @@
 #include "component/AnimationStateMachine.hpp"
 #include "component/LodSettings.hpp"
 #include "component/Deformer.hpp"
+#include "component/StreamVisibility.hpp"
+#include "StreamingBatchQueue.hpp"
+#include "streaming/WorldStreaming.hpp"
 #include "component/InputState.hpp"
 #include "modul/EcsRequestPhaseModule.hpp"
 #include "modul/TransformModule.hpp"
@@ -44,6 +53,32 @@ namespace Lynn {
         App(const App&) = delete;
         App& operator=(const App&) = delete;
 
+        // ---- Extensible N-Slot Dual/Multi-World API (Default: Game + Optional Loading, Extensible to Menu/Cutscene) ----
+        App& setLoadingSceneConfig(const Core::RenderSceneConfig& config);
+        Core::WorldSlotId ensureLoadingSlot();
+        Core::WorldSlotId addWorldSlot(const Core::WorldSlotConfig& config);
+
+        template<typename ModuleT>
+        App& importLoadingModule() {
+            const Core::WorldSlotId slotId = ensureLoadingSlot();
+            auto& slot = *slots_[slotId];
+            Core::SetThreadActiveBridge(slot.bridge.get());
+            slot.ecsWorld.import<ModuleT>();
+            Core::SetThreadActiveBridge(slots_[Core::WORLD_SLOT_GAME]->bridge.get());
+            return *this;
+        }
+
+        template<typename ModuleT>
+        App& importSlotModule(Core::WorldSlotId slotId) {
+            auto& slot = *slots_.at(slotId);
+            Core::SetThreadActiveBridge(slot.bridge.get());
+            slot.ecsWorld.import<ModuleT>();
+            Core::SetThreadActiveBridge(slots_[Core::WORLD_SLOT_GAME]->bridge.get());
+            return *this;
+        }
+
+        App& setOverlayPass(Core::WorldSlotId slotId, Core::IPostToneMapOverlayPass* overlay);
+
         // ---- LuEngine-parity MeshPipe, SkeletonPipe & DeformPipe registration ----
         App& registerMeshPipe(const std::string& name,
                               const RayTracingMeshPipelineConfig& config = {.closestHitShader = "shader/mesh_basic.rchit.spv"});
@@ -64,7 +99,7 @@ namespace Lynn {
         // ---- Geometry, Texture, Assimp Model & Skeleton Model registration ----
         template<typename ShapeT>
         App& registerShape(const std::string& name, bool allowBlasUpdate = false) {
-            Assets::registerShape<ShapeT>(gameWorld_, name, allowBlasUpdate);
+            Assets::registerShape<ShapeT>(world(), name, allowBlasUpdate);
             return *this;
         }
 
@@ -109,21 +144,25 @@ namespace Lynn {
 
         template<typename ModuleT>
         App& importModule() {
-            gameWorld_.import<ModuleT>();
+            world().import<ModuleT>();
             return *this;
         }
 
-        flecs::world& world() { return gameWorld_; }
+        flecs::world& world() { return slots_[Core::WORLD_SLOT_GAME]->ecsWorld; }
+        const flecs::world& world() const { return slots_[Core::WORLD_SLOT_GAME]->ecsWorld; }
+        flecs::world& loadingWorld() { return slots_[ensureLoadingSlot()]->ecsWorld; }
+        flecs::world& world(Core::WorldSlotId slotId) { return slots_.at(slotId)->ecsWorld; }
         Core::Renderer& renderer() { return *renderer_; }
 
-        // Starts the 240 Hz ECS thread and runs the Vulkan Ray Tracing Renderer on the main thread.
+        // Starts all registered WorldSlot ECS threads + Background Render Worker + Active Render Thread.
         void run();
 
     private:
-        void initCoreModules();
+        void initCoreModules(flecs::world& targetWorld);
+        void runSlotEcsLoop(Core::WorldSlot& slot);
 
-        Core::WorldRenderBridge gameBridge_{Core::WorldRole::Game};
-        flecs::world gameWorld_;
+        std::vector<std::unique_ptr<Core::WorldSlot>> slots_;
+        Core::RenderSceneConfig loadingSceneConfig_{Core::RenderSceneConfig::LoadingPreset()};
         std::unique_ptr<Core::Renderer> renderer_;
 
         double targetEcsHz_{240.0};

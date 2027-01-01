@@ -11,23 +11,28 @@ namespace Lynn::Core {
     void createAllocator() {
         VmaAllocatorCreateInfo createInfo{};
         createInfo.vulkanApiVersion = VK_API_VERSION_1_3;
-        createInfo.instance = vkInstance;
-        createInfo.physicalDevice = vkPhysicalDevice;
-        createInfo.device = vkDevice;
+        createInfo.instance         = vkInstance;
+        createInfo.physicalDevice   = vkPhysicalDevice;
+        createInfo.device           = vkDevice;
         // Thread-safe VMA (omits EXTERNALLY_SYNCHRONIZED_BIT) + BDA enabled for RT buffers/AS
         createInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+        if (supportsMemoryBudget) {
+            createInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+        }
+        if (supportsMemoryPriority) {
+            createInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT;
+        }
 
         LYNN_CHECK_VULKAN(
             vmaCreateAllocator(&createInfo, &vmaAllocator),
             "createAllocator", "vmaCreateAllocator");
 
-        // Create an isolated VmaPool exclusively for VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
-        // buffers so BLAS/TLAS memory never shares pages with SBT or general SSBO/staging allocations.
+        // Isolated VmaPool exclusively for VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
         VkBufferCreateInfo sampleAsBuf{};
-        sampleAsBuf.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        sampleAsBuf.size = 4096u;
-        sampleAsBuf.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        sampleAsBuf.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        sampleAsBuf.size        = 4096u;
+        sampleAsBuf.usage       = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
+                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
         sampleAsBuf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
         VmaAllocationCreateInfo sampleAlloc{};
@@ -39,14 +44,23 @@ namespace Lynn::Core {
             "createAllocator", "vmaFindMemoryTypeIndexForBufferInfo(AS)");
 
         VmaPoolCreateInfo poolInfo{};
-        poolInfo.memoryTypeIndex = asMemTypeIndex;
+        poolInfo.memoryTypeIndex        = asMemTypeIndex;
         poolInfo.minAllocationAlignment = 256u;
+        if (supportsMemoryPriority) {
+            poolInfo.priority = 1.0f; // Pin active AS storage at highest residency priority
+        }
         LYNN_CHECK_VULKAN(
             vmaCreatePool(vmaAllocator, &poolInfo, &vmaAsStoragePool),
             "createAllocator", "vmaCreatePool(AS)");
 
         #ifdef LYNN_DEBUG
-        LYNN_LOGI("Allocator", "created", "VMA (BDA + thread-safe + isolated AS pool)");
+        const VramBudgetInfo b = getDeviceLocalVramBudget();
+        LYNN_LOGI("Allocator", "created",
+            "VMA (BDA + thread-safe + isolated AS pool" +
+            std::string(supportsMemoryBudget ? " + EXT_memory_budget" : "") +
+            std::string(supportsMemoryPriority ? " + EXT_memory_priority" : "") +
+            ") | DeviceLocal Budget=" + std::to_string(b.deviceLocalBudgetBytes / (1024ull * 1024ull)) + " MB" +
+            " Usage=" + std::to_string(b.deviceLocalUsageBytes / (1024ull * 1024ull)) + " MB");
         #endif
     }
 
@@ -78,6 +92,25 @@ namespace Lynn::Core {
         out.allocationBytes = total.total.statistics.allocationBytes;
         out.blockCount      = total.total.statistics.blockCount;
         out.blockBytes      = total.total.statistics.blockBytes;
+        return out;
+    }
+
+    VramBudgetInfo getDeviceLocalVramBudget() {
+        VramBudgetInfo out{};
+        if (vmaAllocator == VK_NULL_HANDLE) return out;
+        out.exactOsBudget = supportsMemoryBudget;
+
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(vmaAllocator, budgets);
+
+        for (uint32_t i = 0u; i < vkPhysicalDeviceMemoryProperties.memoryHeapCount; ++i) {
+            const auto& heap = vkPhysicalDeviceMemoryProperties.memoryHeaps[i];
+            if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u) {
+                out.deviceLocalHeapSizeBytes += heap.size;
+                out.deviceLocalBudgetBytes   += budgets[i].budget;
+                out.deviceLocalUsageBytes    += budgets[i].usage;
+            }
+        }
         return out;
     }
 

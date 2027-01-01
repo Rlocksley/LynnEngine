@@ -5,6 +5,7 @@
 #include "PipelineConfig.hpp"
 #include "Texture.hpp"
 #include "Vertex.hpp"
+#include "component/CpuMeshGeometry.hpp"
 #include "flecs.h"
 
 namespace Lynn::Assets {
@@ -114,11 +115,33 @@ namespace Lynn::Assets {
         const std::string& name,
         std::vector<Vertex::Mesh> vertices,
         std::vector<uint32_t> indices,
-        bool allowBlasUpdate = false) {
+        bool allowBlasUpdate = false,
+        float cullScreenRadius = 0.0f,
+        bool keepCpuCopy = false) {
         ScopedRootScope root(world);
         flecs::entity e = world.entity(name.c_str());
-        GetChannel(world).send(EcsRequest::RegisterMeshGeometry{
-            e.id(), std::move(vertices), std::move(indices), allowBlasUpdate
+        if (keepCpuCopy) {
+            e.set<Component::CpuMeshGeometry>(Component::CpuMeshGeometry::fromVertices(vertices, indices));
+        }
+        // Build watertight Cluster-DAG on the calling ECS/Worker thread (0.00 ms Render Thread CPU work!)
+        Shape::MeshClusterDagCpu dag = Shape::buildMeshClusterDag(vertices, indices, allowBlasUpdate);
+        GetChannel(world).send(EcsRequest::RegisterMeshClusterDag{
+            e.id(), std::move(dag), allowBlasUpdate, cullScreenRadius
+        });
+        return e;
+    }
+
+    // Registers a Cluster-DAG pre-built off the Render Thread (zero Render Thread CPU hitch!)
+    inline flecs::entity registerMeshClusterDag(
+        flecs::world& world,
+        const std::string& name,
+        Shape::MeshClusterDagCpu&& dag,
+        bool allowBlasUpdate = false,
+        float cullScreenRadius = 0.0f) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterMeshClusterDag{
+            e.id(), std::move(dag), allowBlasUpdate, cullScreenRadius
         });
         return e;
     }
@@ -178,6 +201,43 @@ namespace Lynn::Assets {
             e.id(), std::move(cpuTexture)
         });
         return e;
+    }
+
+    // Tier 5 Dual-Tier Streamed Texture: uploads <= lowMipMaxDim tail immediately via VK_EXT_host_image_copy,
+    // streams full high-res mips on demand within TexturePackage's VRAM budget!
+    inline flecs::entity registerStreamedTexture(
+        flecs::world& world,
+        const std::string& name,
+        Core::TextureCpu&& cpuTexture,
+        uint32_t lowMipMaxDim = 64u) {
+        ScopedRootScope root(world);
+        flecs::entity e = world.entity(name.c_str());
+        GetChannel(world).send(EcsRequest::RegisterStreamedTexture{
+            e.id(), std::move(cpuTexture), lowMipMaxDim
+        });
+        return e;
+    }
+
+    inline flecs::entity registerStreamedTexture(
+        flecs::world& world,
+        const std::string& name,
+        const std::string& filePath,
+        VkFormat format = VK_FORMAT_R8G8B8A8_SRGB,
+        uint32_t lowMipMaxDim = 64u) {
+        return registerStreamedTexture(world, name, Core::TextureCpu(filePath, format), lowMipMaxDim);
+    }
+
+    inline void touchStreamedTexture(const flecs::world& world, flecs::entity texEntity, bool wantHighRes = true) {
+        if (!texEntity.is_valid()) return;
+        GetChannel(world).send(EcsRequest::TouchStreamedTexture{
+            texEntity.id(), static_cast<uint8_t>(wantHighRes ? 1u : 0u)
+        });
+    }
+
+    inline void setStreamingVramBudgets(const flecs::world& world,
+                                        uint64_t textureBudgetBytes,
+                                        uint64_t clasBudgetBytes = 0u) {
+        GetChannel(world).send(EcsRequest::SetStreamingVramBudgets{textureBudgetBytes, clasBudgetBytes});
     }
 
     inline void unregisterTexture(flecs::world& world, const std::string& name) {

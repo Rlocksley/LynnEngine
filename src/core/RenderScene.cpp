@@ -70,7 +70,17 @@ namespace Lynn::Core {
         deletionQueue_.flush(frameIndex);
     }
 
-    void RenderScene::processEcsRequests(uint32_t frameIndex, uint32_t maxRequests) {
+    void RenderScene::flushAllDeletions() {
+        deletionQueue_.flushAll();
+    }
+
+    void RenderScene::setOverlayPass(IPostToneMapOverlayPass* overlay) {
+        if (packages_) {
+            packages_->postProcess.setOverlayPass(overlay);
+        }
+    }
+
+    bool RenderScene::processEcsRequests(uint32_t frameIndex, uint32_t maxRequests, uint64_t* outBarrierToken) {
         ScopedDescriptorPool scope(descriptorPool_.get());
         auto& p = *packages_;
 
@@ -80,6 +90,7 @@ namespace Lynn::Core {
 
         // 2. Drain atomically transferred ECS commands (transferred at end of each ECS tick)
         auto reqs = bridge_->channel.drain(maxRequests);
+        const bool hadReqs = !reqs.empty();
 
         bool descriptorsNeedUpdate = false;
         uint64_t maxBarrierToken = 0u;
@@ -112,21 +123,40 @@ namespace Lynn::Core {
 
                     const bool geoDeformable = p.geometries.isAlive(geoId) &&
                         ((p.geometries.getGeometryInfo(geoId).flags & GEO_FLAG_DEFORMABLE) != 0u);
-                    const uint32_t meshFlags = geoDeformable ? (r.flags | MESH_FLAG_DEFORMABLE) : r.flags;
-                    const bool isStaticPartition = ((meshFlags & MESH_FLAG_IS_STATIC) != 0u) && !geoDeformable;
-                    const uint32_t ptlasPart = isStaticPartition
-                        ? static_cast<uint32_t>(r.entity % PTLAS_STATIC_PARTITIONS)
-                        : PTLAS_DYNAMIC_PARTITION;
+                    uint32_t meshFlags = geoDeformable ? (r.flags | MESH_FLAG_DEFORMABLE) : r.flags;
+                    if (r.visible == 0u) meshFlags |= MESH_FLAG_HIDDEN;
+                    const bool isHlod            = (meshFlags & MESH_FLAG_HLOD) != 0u;
+                    const bool isStaticPartition = ((meshFlags & MESH_FLAG_IS_STATIC) != 0u) && !geoDeformable && !isHlod;
+                    const uint32_t ptlasPart = isHlod
+                        ? PTLAS_HLOD_PARTITION
+                        : ((r.spatialPartition != UINT32_MAX && isStaticPartition)
+                            ? (r.spatialPartition % PTLAS_STATIC_PARTITIONS)
+                            : (isStaticPartition
+                                ? static_cast<uint32_t>(r.entity % PTLAS_STATIC_PARTITIONS)
+                                : PTLAS_DYNAMIC_PARTITION));
 
+                    const uint32_t oldPart = p.meshes.getMeshPtlasPartition(r.entity);
                     p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, meshFlags, r.visibilityMask,
                                         r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale,
                                         INVALID_INDEX, INVALID_INDEX, ptlasPart);
                     p.deform.onMeshCreated(r.entity, geoId, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
+                    if (oldPart != INVALID_INDEX && oldPart != ptlasPart) {
+                        p.clasPtlas.markPtlasPartitionDirty(oldPart);
+                    }
+                    p.clasPtlas.markPtlasPartitionDirty(ptlasPart);
                 },
                 [&](const EcsRequest::DestroyMesh& r) {
                     p.deform.onMeshDestroyed(r.entity, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
-                    p.meshes.destroyMesh(r.entity);
-                    p.clasPtlas.markPtlasDirty(true);
+                    const uint32_t oldPart = p.meshes.destroyMesh(r.entity);
+                    if (oldPart != INVALID_INDEX) {
+                        p.clasPtlas.markPtlasPartitionDirty(oldPart);
+                    }
+                },
+                [&](const EcsRequest::SetMeshVisibility& r) {
+                    const uint32_t part = p.meshes.setMeshVisibility(r.entity, r.visible != 0u, r.visibilityMaskOverride);
+                    if (part != INVALID_INDEX) {
+                        p.clasPtlas.markPtlasPartitionDirty(part);
+                    }
                 },
                 [&](const EcsRequest::RegisterSkeletonAsset& r) {
                     p.skeletons.registerSkeletonAsset(r.entity, r.asset);
@@ -161,9 +191,11 @@ namespace Lynn::Core {
                     const uint32_t geoId  = p.geometries.getGeometryInfoId(r.mesh);
                     const Material gpuMat = buildGpuMaterial(r.material, p.textures);
 
+                    uint32_t skelFlags = r.flags;
+                    if (r.visible == 0u) skelFlags |= MESH_FLAG_HIDDEN;
                     p.skeletons.createSkeletonMesh(
                         r.parent, r.entity, pipeId, tId, localTId, geoId, gpuMat,
-                        r.nodeIndex, r.flags, r.visibilityMask,
+                        r.nodeIndex, skelFlags, r.visibilityMask,
                         r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale,
                         p.meshes, p.clasPtlas);
                 },
@@ -192,6 +224,11 @@ namespace Lynn::Core {
                         r.entity, std::move(r.lodLevels), r.screenThresholds, r.allowBlasUpdate);
                     p.clasPtlas.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
                 },
+                [&](EcsRequest::RegisterMeshClusterDag& r) {
+                    const GeometryInfoId infoId = p.geometries.addMeshClusterDag(
+                        r.entity, std::move(r.dag), r.allowBlasUpdate, r.cullScreenRadius);
+                    p.clasPtlas.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
+                },
                 [&](const EcsRequest::UnregisterMeshGeometry& r) {
                     p.deform.onGeometryUnregistered(r.entity, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
                     const GeometryInfoId infoId = p.geometries.removeGeometry(r.entity, frameIndex, deletionQueue_);
@@ -202,6 +239,17 @@ namespace Lynn::Core {
                 [&](EcsRequest::RegisterTexture& r) {
                     p.textures.createTexture(r.entity, std::move(r.texture));
                     descriptorsNeedUpdate = true;
+                },
+                [&](EcsRequest::RegisterStreamedTexture& r) {
+                    p.textures.createStreamedTexture(r.entity, std::move(r.texture), r.lowMipMaxDim);
+                    descriptorsNeedUpdate = true;
+                },
+                [&](const EcsRequest::TouchStreamedTexture& r) {
+                    p.textures.touchStreamedTexture(r.entity, p.clasPtlas.getFrameCounter(), r.wantHighRes != 0u);
+                },
+                [&](const EcsRequest::SetStreamingVramBudgets& r) {
+                    if (r.textureBudgetBytes > 0u) p.textures.setStreamingBudgetBytes(r.textureBudgetBytes);
+                    if (r.clasBudgetBytes > 0u)    p.clasStreamingPool.setBudgetBytes(r.clasBudgetBytes);
                 },
                 [&](const EcsRequest::UnregisterTexture& r) {
                     if (p.textures.destroyTexture(r.entity, frameIndex, deletionQueue_)) {
@@ -269,13 +317,14 @@ namespace Lynn::Core {
         const bool anyMeshChanged    = p.meshes.consumeChangedFlag();
         const bool anyTransChanged   = p.transforms.consumeChangedFlag();
 
-        if (staticMeshChanged ||
-            anyTransChanged ||
+        // Note: staticMeshChanged already dirtied exact spatial partition(s) via markPtlasPartitionDirty()!
+        // Only trigger full 256-partition static rebuild when transforms, pipes, or pending CLAS builds changed.
+        if (anyTransChanged ||
             p.rtPipeline.isPipeInfoChanged() ||
             p.clasPtlas.hasPendingStaticBuilds()) {
             p.clasPtlas.markPtlasDirty(true);
-        } else if (transformsMoved || posesUpdated || anyMeshChanged || p.skeletons.hasActiveSkinnedMeshes()) {
-            p.clasPtlas.markPtlasDirty(false);
+        } else if (transformsMoved || posesUpdated || anyMeshChanged || staticMeshChanged || p.skeletons.hasActiveSkinnedMeshes()) {
+            p.clasPtlas.markDynamicPtlasDirty();
         }
 
         // Camera-motion & Cluster-DAG LOD config check
@@ -289,6 +338,12 @@ namespace Lynn::Core {
         // 5. Batched unified RT pipeline + SBT rebuild (at most once per frame)
         p.rtPipeline.rebuildIfDirty(frameIndex, deletionQueue_);
 
+        // 5B. Tier 5 Texture Mip Streaming tick (budgeted LRU promotion/demotion + UPDATE_AFTER_BIND)
+        p.clasStreamingPool.flushFrameStaging(frameIndex);
+        if (p.textures.tickStreaming(frameIndex, p.clasPtlas.getFrameCounter(), deletionQueue_)) {
+            descriptorsNeedUpdate = true;
+        }
+
         // 6. Per-frame safe descriptor updates (only touches frameIndex whose fence just signaled!)
         if (descriptorsNeedUpdate) {
             descriptorDirtyFrames_ = MAX_FRAMES_IN_FLIGHT;
@@ -300,18 +355,21 @@ namespace Lynn::Core {
         }
 
         // 7. Signal LoadingBarrier once this frame's GPU work retires
-        if (maxBarrierToken > 0u) {
+        if (outBarrierToken != nullptr) {
+            *outBarrierToken = maxBarrierToken;
+        } else if (maxBarrierToken > 0u) {
             deletionQueue_.enqueue(frameIndex, [this, maxBarrierToken]() {
-                uint64_t prev = completedBarrierToken_.load(std::memory_order_relaxed);
-                while (prev < maxBarrierToken &&
-                       !completedBarrierToken_.compare_exchange_weak(
-                           prev, maxBarrierToken, std::memory_order_release, std::memory_order_relaxed)) {
-                }
+                publishCompletedBarrierToken(maxBarrierToken);
             });
         }
+
+        const bool hasPendingWork = hadReqs || transformsMoved || posesUpdated || anyMeshChanged ||
+            anyTransChanged || p.clasPtlas.hasPendingStaticBuilds() || (maxBarrierToken > 0u) ||
+            (descriptorDirtyFrames_ > 0u);
+        return hasPendingWork;
     }
 
-    void RenderScene::recordUploadsOnly(uint32_t frameIndex, const Command& cmd) {
+    void RenderScene::recordUploadsOnly(uint32_t frameIndex, const Command& cmd, bool recordProfilerMarks) {
         auto& p = *packages_;
 
         // Stage 0: All staging -> device-local transfers (Camera, Transforms, Meshes, Lights, Textures, Geometries, Skeletons, SBT)
@@ -362,7 +420,9 @@ namespace Lynn::Core {
             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
-        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 1u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        if (recordProfilerMarks) {
+            profiler_.mark(frameIndex, cmd.vkCommandBuffer, 1u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        }
 
         // Stage 2A: Static Asset CLAS, Cluster Templates & 1-Level Single-BLAS Builds (runs before deform/skin instantiate!)
         const bool builtStaticClas = p.clasPtlas.recordStaticClasBuilds(frameIndex, cmd);
@@ -408,7 +468,9 @@ namespace Lynn::Core {
             p.clasPtlas,
             cmd);
 
-        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 2u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        if (recordProfilerMarks) {
+            profiler_.mark(frameIndex, cmd.vkCommandBuffer, 2u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+        }
 
         // Stage 3B: Batched Indirect INSTANTIATE_TRIANGLE_CLUSTER_NV + BUILD_CLUSTERS_BOTTOM_LEVEL_NV
         // for ALL deformed + skinned clusters in 1 GPU batch!
@@ -435,10 +497,12 @@ namespace Lynn::Core {
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
             VK_ACCESS_2_MEMORY_READ_BIT);
 
-        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 3u,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        if (recordProfilerMarks) {
+            profiler_.mark(frameIndex, cmd.vkCommandBuffer, 3u,
+                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        }
 
-        // Stage 4: 66-Partition PTLAS Instance Builder -> vkCmdBuildPartitionedAccelerationStructuresNV
+        // Stage 4: 259-Partition PTLAS Instance Builder -> vkCmdBuildPartitionedAccelerationStructuresNV
         p.clasPtlas.recordPtlasBuild(
             frameIndex,
             p.meshes.getMeshHighWater(),
@@ -455,14 +519,16 @@ namespace Lynn::Core {
             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
-        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 4u, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        if (recordProfilerMarks) {
+            profiler_.mark(frameIndex, cmd.vkCommandBuffer, 4u, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+        }
     }
 
     void RenderScene::recordFullFrame(uint32_t frameIndex, const Command& cmd) {
         auto& p = *packages_;
 
         profiler_.beginFrame(frameIndex, cmd.vkCommandBuffer);
-        recordUploadsOnly(frameIndex, cmd);
+        recordUploadsOnly(frameIndex, cmd, /*recordProfilerMarks=*/true);
 
         // Stage 6: Hardware Ray Tracing Pass (HDR R16G16B16A16_SFLOAT output)
         p.postProcess.transitionHdrForRayTracing(cmd.vkCommandBuffer);

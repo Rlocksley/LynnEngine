@@ -25,6 +25,7 @@ namespace Lynn::Core {
         uint32_t staticMultiLevelBlas{0u};
         uint32_t activeDynClusters{0u};
         uint32_t activeDynBlas{0u};
+        uint32_t lastDirtyStaticPartitions{0u};
         // Backward-compatible legacy array fields populated for existing soak/showcase checks
         uint32_t lodCounts[MAX_GEOMETRY_LODS]{0u, 0u, 0u, 0u};
     };
@@ -99,6 +100,23 @@ namespace Lynn::Core {
             if (includeStatic) {
                 staticCutDirtyFrames_   = MAX_FRAMES_IN_FLIGHT;
                 staticPtlasDirtyFrames_ = MAX_FRAMES_IN_FLIGHT;
+                hlodDirtyFrames_        = MAX_FRAMES_IN_FLIGHT;
+                for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+                    dirtyStaticMask_[f].fill(0xFFFFFFFFu);
+                }
+            }
+        }
+        void markPtlasPartitionDirty(uint32_t partIdx) {
+            ptlasDirtyFrames_ = MAX_FRAMES_IN_FLIGHT;
+            if (partIdx < PTLAS_STATIC_PARTITIONS) {
+                const uint32_t word = partIdx >> 5u;
+                const uint32_t bit  = 1u << (partIdx & 31u);
+                for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+                    dirtyStaticMask_[f][word] |= bit;
+                }
+                staticCutDirtyFrames_ = MAX_FRAMES_IN_FLIGHT;
+            } else if (partIdx == PTLAS_HLOD_PARTITION) {
+                hlodDirtyFrames_ = MAX_FRAMES_IN_FLIGHT;
             }
         }
         void markDynamicPtlasDirty() { ptlasDirtyFrames_ = MAX_FRAMES_IN_FLIGHT; }
@@ -306,6 +324,8 @@ namespace Lynn::Core {
         BufferGpu<uint8_t>                                 ptlasIndirectCmdBuffer_; // 32 B: VkPtlasIndirectCmd (24 B) + cmdCount (4 B) + pad (4 B)
         uint32_t                                           ptlasDirtyFrames_{MAX_FRAMES_IN_FLIGHT};
         uint32_t                                           staticPtlasDirtyFrames_{MAX_FRAMES_IN_FLIGHT};
+        uint32_t                                           hlodDirtyFrames_{MAX_FRAMES_IN_FLIGHT};
+        std::array<std::array<uint32_t, 8u>, MAX_FRAMES_IN_FLIGHT> dirtyStaticMask_{};
 
         // ---- Zero-Stall Telemetry & Active Deform Bitmask ----
         BufferHostGpu<uint32_t> clasCountersBuffer_;

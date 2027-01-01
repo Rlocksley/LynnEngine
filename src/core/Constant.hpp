@@ -28,11 +28,22 @@ namespace Lynn::Core {
     constexpr uint32_t CLUSTER_GROUP_TARGET_SIZE  = 4u;
     constexpr uint32_t MAX_CLUSTER_DAG_LEVELS     = 8u;
 
-    // PTLAS (VK_NV_partitioned_acceleration_structure) partition layout
-    constexpr uint32_t PTLAS_STATIC_PARTITIONS    = 64u;
-    constexpr uint32_t PTLAS_DYNAMIC_PARTITION    = 64u;
-    constexpr uint32_t PTLAS_SKELETON_PARTITION   = 65u;
-    constexpr uint32_t PTLAS_TOTAL_PARTITIONS     = 66u;
+    // PTLAS (VK_NV_partitioned_acceleration_structure) Spatial Partition Layout:
+    //   [0..255] : 16x16 Torus Spatial Static Cell Partitions (adjacent 16x16 cells never collide!)
+    //   [256]    : Spatial Cell HLOD Proxy Partition
+    //   [257]    : Dynamic Mesh & DeformPackage Partition
+    //   [258]    : Skinned & Rigid-Attached SkeletonMesh Partition
+    constexpr uint32_t PTLAS_STATIC_PARTITIONS    = 256u;
+    constexpr uint32_t PTLAS_HLOD_PARTITION       = 256u;
+    constexpr uint32_t PTLAS_DYNAMIC_PARTITION    = 257u;
+    constexpr uint32_t PTLAS_SKELETON_PARTITION   = 258u;
+    constexpr uint32_t PTLAS_TOTAL_PARTITIONS     = 259u;
+
+    inline uint32_t hashSpatialCellToPtlasPartition(int32_t cx, int32_t cz) noexcept {
+        const uint32_t ux = static_cast<uint32_t>(cx) & 15u;
+        const uint32_t uz = static_cast<uint32_t>(cz) & 15u;
+        return (uz << 4u) | ux; // [0..255]
+    }
 
     // Skeleton animation & crowd scaling capacities (1:1 LuEngine parity)
     constexpr uint32_t MAX_BONES_PER_SKELETON       = 128u;

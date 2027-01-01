@@ -19,6 +19,8 @@ const uint MESH_FLAG_ALPHA_TESTED    = 1u << 2;
 const uint MESH_FLAG_TWO_SIDED       = 1u << 3;
 const uint MESH_FLAG_IS_SKELETON     = 1u << 4;
 const uint MESH_FLAG_DEFORMABLE      = 1u << 5;
+const uint MESH_FLAG_HIDDEN          = 1u << 6;
+const uint MESH_FLAG_HLOD            = 1u << 7;
 
 const uint MESH_LOD_FLAG_DISABLE_LOD = 1u << 0;
 const uint MESH_LOD_FLAG_NEVER_CULL  = 1u << 1;
@@ -31,9 +33,11 @@ const uint LYNN_VIS_PRIMARY          = 0x01u;
 const uint LYNN_VIS_REFLECTION       = 0x02u;
 const uint LYNN_VIS_SHADOW           = 0x04u;
 
-const uint PTLAS_STATIC_PARTITIONS   = 64u;
-const uint PTLAS_DYNAMIC_PARTITION   = 64u;
-const uint PTLAS_SKELETON_PARTITION  = 65u;
+const uint PTLAS_STATIC_PARTITIONS   = 256u;
+const uint PTLAS_HLOD_PARTITION      = 256u;
+const uint PTLAS_DYNAMIC_PARTITION   = 257u;
+const uint PTLAS_SKELETON_PARTITION  = 258u;
+const uint PTLAS_TOTAL_PARTITIONS    = 259u;
 
 // VkPartitionedAccelerationStructureInstanceFlagBitsNV
 const uint VK_PTLAS_INST_CULL_DISABLE    = 0x00000001u;

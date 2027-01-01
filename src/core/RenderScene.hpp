@@ -18,6 +18,7 @@
 #include "RayTracingPipelinePackage.hpp"
 #include "SkeletonPackage.hpp"
 #include "ClasPtlasPackage.hpp"
+#include "ClasStreamingPool.hpp"
 #include "DeformPackage.hpp"
 
 namespace Lynn::Core {
@@ -32,10 +33,21 @@ namespace Lynn::Core {
         RenderScene& operator=(const RenderScene&) = delete;
 
         void flushDeletions(uint32_t frameIndex);
-        void processEcsRequests(uint32_t frameIndex, uint32_t maxRequests = 65536u);
-        void recordUploadsOnly(uint32_t frameIndex, const Command& cmd);
+        void flushAllDeletions();
+        bool processEcsRequests(uint32_t frameIndex, uint32_t maxRequests = 65536u, uint64_t* outBarrierToken = nullptr);
+        void recordUploadsOnly(uint32_t frameIndex, const Command& cmd, bool recordProfilerMarks = false);
         void recordFullFrame(uint32_t frameIndex, const Command& cmd);
         void onSwapchainRecreated();
+        void setOverlayPass(IPostToneMapOverlayPass* overlay);
+
+        void publishCompletedBarrierToken(uint64_t token) {
+            if (token == 0u) return;
+            uint64_t prev = completedBarrierToken_.load(std::memory_order_relaxed);
+            while (prev < token &&
+                   !completedBarrierToken_.compare_exchange_weak(
+                       prev, token, std::memory_order_release, std::memory_order_relaxed)) {
+            }
+        }
 
         uint64_t getCompletedBarrierToken() const {
             return completedBarrierToken_.load(std::memory_order_acquire);
@@ -44,6 +56,12 @@ namespace Lynn::Core {
         std::string getProfilerSummary() const;
         GpuProfiler::TimingsMs getGpuTimings() const { return profiler_.getTimings(); }
         LodStats getLodStats() const { return packages_ ? packages_->clasPtlas.getLodStats() : LodStats{}; }
+        TextureStreamingStats getTextureStreamingStats() const {
+            return packages_ ? packages_->textures.getStreamingStats() : TextureStreamingStats{};
+        }
+        ClasStreamingStats getClasStreamingStats() const {
+            return packages_ ? packages_->clasStreamingPool.getStats() : ClasStreamingStats{};
+        }
 
     private:
         struct Packages {
@@ -57,6 +75,7 @@ namespace Lynn::Core {
             RayTracingPipelinePackage rtPipeline;
             SkeletonPackage           skeletons;
             ClasPtlasPackage          clasPtlas;
+            ClasStreamingPool         clasStreamingPool;
             DeformPackage             deform;
 
             explicit Packages(const RenderSceneConfig& cfg)
@@ -64,7 +83,7 @@ namespace Lynn::Core {
                   camera(),
                   transforms(cfg.maxTransforms),
                   lights(cfg.maxLights),
-                  textures(cfg.maxTextures),
+                  textures(cfg.maxTextures, cfg.textureStreamingBudgetBytes),
                   geometries(cfg.maxMeshVertices, cfg.maxMeshIndices, cfg.maxGeometryInfos,
                              cfg.maxClusterNodes, cfg.maxSkeletonVertices),
                   meshes(cfg.maxMeshes),
@@ -73,6 +92,7 @@ namespace Lynn::Core {
                   clasPtlas(cfg.maxMeshes, cfg.maxGeometryInfos, cfg.maxClusterNodes, cfg.blasScratchBudgetBytes,
                             transforms, meshes, geometries, rtPipeline.getPipeInfoBuffer(),
                             skeletons.getSkeletonMatrixBuffer()),
+                  clasStreamingPool(cfg.clasStreamingPoolBudgetBytes),
                   deform(cfg.maxDeformTargets, cfg.maxDeformVertices, camera, textures) {
                 skeletons.buildClasDescriptorSets(transforms, meshes, geometries, clasPtlas);
                 rtPipeline.buildDescriptorSet(

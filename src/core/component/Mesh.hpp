@@ -8,6 +8,7 @@
 #include "component/Static.hpp"
 #include "component/LodSettings.hpp"
 #include "component/Deformer.hpp"
+#include "component/StreamVisibilityTypes.hpp"
 #include "instance/MeshInstance.hpp"
 
 namespace Lynn {
@@ -123,6 +124,30 @@ namespace Lynn {
                                     (lodCfg.neverCull  ? static_cast<uint8_t>(Core::MESH_LOD_FLAG_NEVER_CULL)  : 0u);
                                 const uint32_t lodClamp = Core::packMeshLodClampAndFlags(lodCfg.minLod, lodCfg.maxLod, lodFlags);
 
+                                uint32_t spatialPart = UINT32_MAX;
+                                if (const auto* childHint = entity.try_get<Component::SpatialPartitionHint>()) {
+                                    spatialPart = childHint->partition;
+                                    if (childHint->isHlod) flags |= Core::MESH_FLAG_HLOD;
+                                } else if (transformOwner.is_valid()) {
+                                    if (const auto* parentHint = transformOwner.try_get<Component::SpatialPartitionHint>()) {
+                                        spatialPart = parentHint->partition;
+                                        if (parentHint->isHlod) flags |= Core::MESH_FLAG_HLOD;
+                                    }
+                                }
+
+                                bool visible = !entity.has<Component::MeshHidden>() &&
+                                               (!transformOwner.is_valid() || !transformOwner.has<Component::MeshHidden>());
+                                uint8_t visMask = meshes[i].visibilityMask;
+                                if (const auto* sv = entity.try_get<Component::StreamVisibility>()) {
+                                    visible = visible && sv->visible;
+                                    if (sv->maskOverride != 0u) visMask = sv->maskOverride;
+                                } else if (transformOwner.is_valid()) {
+                                    if (const auto* psv = transformOwner.try_get<Component::StreamVisibility>()) {
+                                        visible = visible && psv->visible;
+                                        if (psv->maskOverride != 0u) visMask = psv->maskOverride;
+                                    }
+                                }
+
                                 batch.push_back(EcsRequest::CreateMesh{
                                     transformOwner.id(),
                                     entity.id(),
@@ -130,11 +155,13 @@ namespace Lynn {
                                     meshes[i].pipeline.id(),
                                     EcsRequest::MaterialData{materials[i]},
                                     flags,
-                                    meshes[i].visibilityMask,
+                                    visMask,
                                     lodClamp,
                                     lodCfg.lodBias,
                                     lodCfg.cullScreenRadius,
-                                    lodCfg.shadowCullScale
+                                    lodCfg.shadowCullScale,
+                                    spatialPart,
+                                    static_cast<uint8_t>(visible ? 1u : 0u)
                                 });
                                 entity.remove<Component::MeshGpuDirty>();
                             }

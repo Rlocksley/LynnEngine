@@ -81,19 +81,25 @@ namespace Lynn::Core {
             return id;
         }
 
-        void destroyMesh(MeshEntity entity) {
+        // Returns the previous PTLAS partition of the destroyed mesh so per-partition dirtying works in O(1)
+        uint32_t destroyMesh(MeshEntity entity) {
             const auto it = entityToMeshId_.find(entity);
-            if (it == entityToMeshId_.end()) return;
+            if (it == entityToMeshId_.end()) return INVALID_INDEX;
             const MeshId id = it->second;
+            const uint32_t oldPart = meshes_[id].ptlasPartition;
             if ((meshes_[id].flags & MESH_FLAG_IS_STATIC) != 0u) {
                 staticChanged_ = true;
             }
             entityToMeshId_.erase(it);
             meshBuffer_.free(id);
-            meshes_[id] = Mesh{}; // valid == 0
-            alive_[id] = false;
+            // Preserve oldPart in dead slot (valid == 0) so ptlas_build_instances clears ONLY that partition!
+            Mesh dead{};
+            dead.ptlasPartition = oldPart;
+            meshes_[id] = dead;
+            alive_[id]  = false;
             dirty_.mark(id);
             anyChanged_ = true;
+            return oldPart;
         }
 
         bool hasMesh(MeshEntity entity) const {
@@ -124,6 +130,32 @@ namespace Lynn::Core {
             }
             dirty_.mark(id);
             anyChanged_ = true;
+        }
+
+        // O(1) warm-slot visibility toggle: returns affected PTLAS partition (or INVALID_INDEX if unchanged)
+        uint32_t setMeshVisibility(MeshEntity entity, bool visible, uint8_t maskOverride = 0u) {
+            const auto it = entityToMeshId_.find(entity);
+            if (it == entityToMeshId_.end()) return INVALID_INDEX;
+            const MeshId id = it->second;
+            const uint32_t prevFlags = meshes_[id].flags;
+            const uint32_t nextFlags = visible ? (prevFlags & ~MESH_FLAG_HIDDEN) : (prevFlags | MESH_FLAG_HIDDEN);
+            const uint32_t nextMask  = (maskOverride != 0u) ? static_cast<uint32_t>(maskOverride) : meshes_[id].visibilityMask;
+            if (nextFlags == prevFlags && nextMask == meshes_[id].visibilityMask) {
+                return INVALID_INDEX;
+            }
+            meshes_[id].flags          = nextFlags;
+            meshes_[id].visibilityMask = nextMask;
+            dirty_.mark(id);
+            anyChanged_ = true;
+            if ((nextFlags & MESH_FLAG_IS_STATIC) != 0u) {
+                staticChanged_ = true;
+            }
+            return meshes_[id].ptlasPartition;
+        }
+
+        uint32_t getMeshPtlasPartition(MeshEntity entity) const {
+            const auto it = entityToMeshId_.find(entity);
+            return (it != entityToMeshId_.end()) ? meshes_[it->second].ptlasPartition : INVALID_INDEX;
         }
 
         bool consumeChangedFlag() {

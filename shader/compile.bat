@@ -59,6 +59,8 @@ for %%F in (
     deform_cloth_wind.comp
     deform_proctex_displace.comp
     deform_water.rchit
+    physics_debug.rchit
+    physics_debug.rahit
 ) do (
     echo Compiling %%F ...
     "%GLSLC%" --target-env=vulkan1.3 --target-spv=spv1.6 -I "%DIR%" "%DIR%\%%F" -o "%DIR%\%%F.spv"

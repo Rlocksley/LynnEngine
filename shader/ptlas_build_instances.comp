@@ -44,10 +44,23 @@ layout(push_constant) uniform PushConstants {
     uint     meshHighWater;
     uint     maxWriteInstances;
     float    globalLodScale;
-    uint     flags;              // bit0=enableLod, bit1=enableCulling, bit2=includeStaticPartitions
+    uint     flags;              // bit0=enableLod, bit1=enableCulling, bit2=fullStaticRebuild, bit3=includeHlod
     uint     _pad0;
     uint     _pad1;
+    uvec4    dirtyStaticMask0;   // Spatial static partitions 0..127
+    uvec4    dirtyStaticMask1;   // Spatial static partitions 128..255
 } pc;
+
+bool isStaticPartitionDirty(uint partIdx) {
+    if ((pc.flags & 4u) != 0u) return true; // fullStaticRebuild
+    if (partIdx >= PTLAS_STATIC_PARTITIONS) return true;
+    uint word = partIdx >> 5u;
+    uint bit  = 1u << (partIdx & 31u);
+    if (word < 4u) {
+        return (pc.dirtyStaticMask0[word] & bit) != 0u;
+    }
+    return (pc.dirtyStaticMask1[word - 4u] & bit) != 0u;
+}
 
 void emitInstance(VkPtlasWriteInstance wi) {
     uint outIdx = atomicAdd(ptlasIndirect.cmd.argCount, 1u);
@@ -84,29 +97,53 @@ void main() {
     if (idx >= pc.meshHighWater) return;
 
     Mesh m = meshes[idx];
-    bool includeStatic = (pc.flags & 4u) != 0u;
+    bool fullStatic  = (pc.flags & 4u) != 0u;
+    bool includeHlod = (pc.flags & 8u) != 0u;
 
     if (m.valid == 0u) {
-        if (includeStatic) {
-            emitInstance(makeEmptyWrite(idx, PTLAS_DYNAMIC_PARTITION));
+        uint deadPart = (m.ptlasPartition < PTLAS_TOTAL_PARTITIONS) ? m.ptlasPartition : PTLAS_DYNAMIC_PARTITION;
+        if (deadPart < PTLAS_STATIC_PARTITIONS) {
+            if (isStaticPartitionDirty(deadPart)) {
+                emitInstance(makeEmptyWrite(idx, deadPart));
+            }
+        } else if (deadPart == PTLAS_HLOD_PARTITION) {
+            if (fullStatic || includeHlod) {
+                emitInstance(makeEmptyWrite(idx, deadPart));
+            }
+        } else {
+            emitInstance(makeEmptyWrite(idx, deadPart));
         }
         return;
     }
 
     GeometryInfo geo = infos[m.geometryInfoId];
     bool isDeformGeo = ((m.flags & MESH_FLAG_DEFORMABLE) != 0u) || ((geo.flags & GEO_FLAG_DEFORMABLE) != 0u);
-    bool isStatic = (m.flags & MESH_FLAG_IS_STATIC) != 0u
-                 && (m.flags & MESH_FLAG_IS_SKELETON) == 0u
-                 && !isDeformGeo;
+    bool isHlod      = (m.flags & MESH_FLAG_HLOD) != 0u;
+    bool isStatic    = (m.flags & MESH_FLAG_IS_STATIC) != 0u
+                    && (m.flags & MESH_FLAG_IS_SKELETON) == 0u
+                    && !isDeformGeo
+                    && !isHlod;
     uint partIdx = m.ptlasPartition;
     if (isDeformGeo) {
         partIdx = PTLAS_DYNAMIC_PARTITION;
-    } else if (partIdx >= PTLAS_STATIC_PARTITIONS + 2u) {
+    } else if (isHlod) {
+        partIdx = PTLAS_HLOD_PARTITION;
+    } else if (partIdx >= PTLAS_TOTAL_PARTITIONS) {
         partIdx = isStatic ? (idx & (PTLAS_STATIC_PARTITIONS - 1u)) : PTLAS_DYNAMIC_PARTITION;
     }
 
-    // Fast PTLAS incremental mode: skip unchanged static partitions completely!
-    if (isStatic && !includeStatic) {
+    // Fast PTLAS per-partition incremental mode: skip untouched spatial static & HLOD partitions!
+    if (isStatic && !isStaticPartitionDirty(partIdx)) {
+        return;
+    }
+    if (isHlod && !fullStatic && !includeHlod) {
+        return;
+    }
+
+    // Tier 3 Warm-Slot Visibility Toggle (Component::MeshHidden / StreamVisibility):
+    // Keeps GPU slot warm while clearing PTLAS instance in O(1) at zero ray-trace cost!
+    if ((m.flags & MESH_FLAG_HIDDEN) != 0u) {
+        emitInstance(makeEmptyWrite(idx, partIdx));
         return;
     }
 

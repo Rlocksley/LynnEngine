@@ -12,6 +12,8 @@ namespace Lynn::Core {
     constexpr uint32_t MESH_FLAG_TWO_SIDED    = 1u << 3;
     constexpr uint32_t MESH_FLAG_IS_SKELETON  = 1u << 4; // Owned by Component::SkeletonMesh
     constexpr uint32_t MESH_FLAG_DEFORMABLE   = 1u << 5; // Driven by DeformPackage
+    constexpr uint32_t MESH_FLAG_HIDDEN       = 1u << 6; // Warm-slot hidden (Tier 3 fast visibility toggle)
+    constexpr uint32_t MESH_FLAG_HLOD         = 1u << 7; // Spatial cell HLOD proxy (PTLAS HLOD partition)
 
     constexpr uint32_t MESH_LOD_FLAG_DISABLE_LOD = 1u << 0;
     constexpr uint32_t MESH_LOD_FLAG_NEVER_CULL  = 1u << 1;

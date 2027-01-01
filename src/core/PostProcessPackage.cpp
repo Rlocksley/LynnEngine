@@ -374,6 +374,9 @@ namespace Lynn::Core {
         if (pipelineFormat_ != vkSurfaceFormatKHR.format) {
             createToneMapPipeline();
         }
+        if (overlayPass_) {
+            overlayPass_->onSwapchainRecreated(vkExtent2D, vkSurfaceFormatKHR.format);
+        }
     }
 
     void PostProcessPackage::transitionHdrForRayTracing(VkCommandBuffer cmd) {
@@ -592,6 +595,11 @@ namespace Lynn::Core {
 
         vkCmdDraw(cmd.vkCommandBuffer, 3u, 1u, 0u, 0u);
         vkCmdEndRendering(cmd.vkCommandBuffer);
+
+        // 3B. Optional post-tonemap overlay pass seam (future 2D UI / HUD for Game/Loading/Menu worlds)
+        if (overlayPass_) {
+            overlayPass_->recordOverlay(frameIndex, cmd.vkCommandBuffer, swapView, vkExtent2D);
+        }
 
         // 4. Swapchain COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC_KHR
         transitionImage2(
