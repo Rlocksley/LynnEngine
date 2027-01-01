@@ -10,6 +10,8 @@
 #include "Texture.hpp"
 #include "PipelineConfig.hpp"
 #include "DeformDesc.hpp"
+#include "AnimationLibrary.hpp"
+#include "ClusterDagBuilder.hpp"
 
 namespace Lynn {
 
@@ -72,12 +74,53 @@ namespace Lynn {
             MaterialData    material{};
             uint32_t        flags{1u};
             uint8_t         visibilityMask{0xFFu};
-            uint32_t        lodClampAndFlags{0x00000300u};
+            uint32_t        lodClampAndFlags{0x00000700u};
             float           lodBias{0.0f};
             float           cullScreenRadius{-1.0f};
             float           shadowCullScale{0.35f};
         };
         struct DestroyMesh { flecs::entity_t entity{0u}; };
+
+        // ---- Skeleton & Skinned/Rigid-Attached SkeletonMesh Requests (1:1 LuEngine Parity) ----
+        struct UpdateSkeletonPose {
+            flecs::entity_t entity{0u};
+            uint32_t        firstPose{0u};
+            uint32_t        nodeCount{0u};
+        };
+        struct RegisterSkeletonAsset {
+            flecs::entity_t     entity{0u};
+            Core::SkeletonAsset asset{};
+        };
+        struct UnregisterSkeletonAsset { flecs::entity_t entity{0u}; };
+
+        struct RegisterSkeletonGeometry {
+            flecs::entity_t              entity{0u};
+            Shape::SkeletonClusterDagCpu dag{};
+            float                        cullScreenRadius{0.0f};
+        };
+        struct UnregisterSkeletonGeometry { flecs::entity_t entity{0u}; };
+
+        struct CreateSkeleton {
+            flecs::entity_t entity{0u};
+            flecs::entity_t asset{0u};
+        };
+        struct DestroySkeleton { flecs::entity_t entity{0u}; };
+
+        struct CreateSkeletonMesh {
+            flecs::entity_t parent{0u};
+            flecs::entity_t entity{0u};
+            flecs::entity_t mesh{0u};
+            flecs::entity_t pipe{0u};
+            MaterialData    material{};
+            uint32_t        nodeIndex{UINT32_MAX}; // UINT32_MAX = skinned, else rigid bone attachment
+            uint32_t        flags{1u};
+            uint8_t         visibilityMask{0xFFu};
+            uint32_t        lodClampAndFlags{0x00000700u};
+            float           lodBias{0.0f};
+            float           cullScreenRadius{-1.0f};
+            float           shadowCullScale{0.35f};
+        };
+        struct DestroySkeletonMesh { flecs::entity_t entity{0u}; };
 
         struct CreateLight  { flecs::entity_t parent{0u}; flecs::entity_t entity{0u}; Component::Light light{}; };
         struct DestroyLight { flecs::entity_t entity{0u}; };
@@ -138,6 +181,10 @@ namespace Lynn {
             CreateTransform, DestroyTransform,
             CreateMeshTransform, DestroyMeshTransform,
             CreateMesh, DestroyMesh,
+            RegisterSkeletonAsset, UnregisterSkeletonAsset,
+            RegisterSkeletonGeometry, UnregisterSkeletonGeometry,
+            CreateSkeleton, DestroySkeleton,
+            CreateSkeletonMesh, DestroySkeletonMesh,
             CreateLight, DestroyLight,
             UpdateCamera,
             RegisterMeshGeometry, RegisterMeshGeometryLod, UnregisterMeshGeometry,

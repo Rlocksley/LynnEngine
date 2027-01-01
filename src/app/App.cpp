@@ -41,6 +41,8 @@ namespace Lynn {
         gameWorld_.import<Module::Material>();
         gameWorld_.import<Module::Light>();
         gameWorld_.import<Module::Mesh>();
+        gameWorld_.import<Module::Skeleton>();
+        gameWorld_.import<Module::AnimationStateMachine>();
         gameWorld_.import<Module::InputState>();
 
         // Atomic end-of-tick ECS -> Renderer channel transfer
@@ -58,6 +60,16 @@ namespace Lynn {
 
     App& App::unregisterMeshPipe(const std::string& name) {
         Assets::unregisterMeshPipe(gameWorld_, name);
+        return *this;
+    }
+
+    App& App::registerSkeletonPipe(const std::string& name, const RayTracingMeshPipelineConfig& config) {
+        Assets::registerSkeletonPipe(gameWorld_, name, config);
+        return *this;
+    }
+
+    App& App::unregisterSkeletonPipe(const std::string& name) {
+        Assets::unregisterSkeletonPipe(gameWorld_, name);
         return *this;
     }
 
@@ -106,6 +118,26 @@ namespace Lynn {
                         bool autoGenerateLods) {
         Assets::loadModel(gameWorld_, prefabName, modelPath, defaultPipeName, normalizeToUnitSize, autoGenerateLods);
         return *this;
+    }
+
+    App& App::loadSkeletonModel(const std::string& name,
+                                const std::string& filePath,
+                                const std::string& prefix,
+                                const std::string& pipelineName,
+                                float bakeFrameRate) {
+        Assets::loadSkeletonModel(gameWorld_, name, filePath, prefix, pipelineName, bakeFrameRate);
+        return *this;
+    }
+
+    App& App::loadSkeletonAnimations(const std::string& skeletonName,
+                                     const std::string& filePath,
+                                     float bakeFrameRate) {
+        Assets::loadSkeletonAnimations(gameWorld_, skeletonName, filePath, bakeFrameRate);
+        return *this;
+    }
+
+    uint32_t App::skeletonNode(const std::string& skeletonName, const std::string& nodeName) const {
+        return Assets::skeletonNode(gameWorld_, skeletonName, nodeName);
     }
 
     App& App::registerModelGeometry(const std::string& geometryName,

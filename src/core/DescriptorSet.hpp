@@ -23,6 +23,11 @@ namespace Lynn::Core {
             const std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT>& accelStructs,
             VkShaderStageFlags stages);
 
+        DescriptorSet& addPartitionedAccelerationStructurePerFrame(
+            uint32_t binding,
+            const std::array<VkDeviceAddress, MAX_FRAMES_IN_FLIGHT>& ptlasAddresses,
+            VkShaderStageFlags stages);
+
         DescriptorSet& addStorageImage(
             uint32_t binding,
             const VkImageView& imageView,
@@ -57,6 +62,7 @@ namespace Lynn::Core {
         enum class ResourceKind : uint8_t {
             Buffer,
             AccelerationStructure,
+            PartitionedAccelerationStructure,
             StorageImage,
             SampledImage,
             TextureVector
@@ -72,6 +78,7 @@ namespace Lynn::Core {
 
             const IBufferResource* buffer{nullptr};
             const std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT>* accelStructs{nullptr};
+            const std::array<VkDeviceAddress, MAX_FRAMES_IN_FLIGHT>* ptlasAddresses{nullptr};
             const VkSampler* sampler{nullptr};
             const VkImageView* imageView{nullptr};
             VkImageLayout imageLayout{VK_IMAGE_LAYOUT_UNDEFINED};

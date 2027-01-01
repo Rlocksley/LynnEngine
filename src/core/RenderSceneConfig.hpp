@@ -7,9 +7,11 @@
 namespace Lynn::Core {
 
     struct RenderSceneConfig {
-        uint32_t maxMeshVertices{MAX_MESH_VERTICES};
-        uint32_t maxMeshIndices{MAX_MESH_INDICES};
+        uint32_t maxMeshVertices{2u * 1024u * 1024u};
+        uint32_t maxMeshIndices{12u * 1024u * 1024u};
         uint32_t maxGeometryInfos{MAX_GEOMETRY_INFOS};
+        uint32_t maxClusterNodes{131072u};
+        uint32_t maxSkeletonVertices{1024u * 1024u};
         uint32_t maxTransforms{MAX_TRANSFORMS};
         uint32_t maxMeshes{MAX_MESHES};
         uint32_t maxTextures{MAX_TEXTURES};

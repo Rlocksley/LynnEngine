@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         .enableDistanceCulling = true,
         .lodBias               = 0.0f,
         .lodHysteresis         = 0.12f,
-        .lodDebugMode          = static_cast<Lynn::LodDebugMode>(std::min(opts.lodDebugMode, 2u))
+        .lodDebugMode          = static_cast<Lynn::LodDebugMode>(std::min(opts.lodDebugMode, 4u))
     };
 
     Lynn::App app("LynnEngine — The Astral Tesseract (Press SPACE for Flying Clip)", width, height, sceneCfg);

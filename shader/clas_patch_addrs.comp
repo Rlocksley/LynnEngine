@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct AddrPatch {
+    uint dstIndex;
+    uint srcIndex;
+};
+
+layout(buffer_reference, scalar) readonly  buffer PatchListRef { AddrPatch patches[]; };
+layout(buffer_reference, scalar) readonly  buffer SrcAddrsRef  { uint64_t  addrs[];   };
+layout(buffer_reference, scalar) writeonly buffer DstAddrsRef  { uint64_t  addrs[];   };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t patchListAddr;
+    uint64_t srcAddrsAddr;
+    uint64_t dstAddrsAddr;
+    uint     count;
+    uint     _pad0;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) return;
+    PatchListRef pRef = PatchListRef(pc.patchListAddr);
+    SrcAddrsRef  sRef = SrcAddrsRef(pc.srcAddrsAddr);
+    DstAddrsRef  dRef = DstAddrsRef(pc.dstAddrsAddr);
+    AddrPatch p = pRef.patches[idx];
+    dRef.addrs[p.dstIndex] = sRef.addrs[p.srcIndex];
+}

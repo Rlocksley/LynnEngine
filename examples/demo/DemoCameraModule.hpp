@@ -97,10 +97,12 @@ namespace LynnDemo {
                     // V -> cycle Unified RT LOD Debug Heatmap (Off -> Geometry LOD -> Ray-Cone Mip)
                     if (input.wasKeyPressedThisFrame(Lynn::KeyCode::keyV)) {
                         if (auto* st = it.world().try_get_mut<DemoSkyToggle>()) {
-                            const uint32_t next = (static_cast<uint32_t>(st->rtCfg.lodDebugMode) + 1u) % 3u;
+                            const uint32_t next = (static_cast<uint32_t>(st->rtCfg.lodDebugMode) + 1u) % 5u;
                             st->rtCfg.lodDebugMode = static_cast<Lynn::LodDebugMode>(next);
                             Lynn::Assets::updateRayTracingConfig(it.world(), st->rtCfg);
-                            static constexpr const char* kNames[3] = {"OFF (PBR)", "Geometry LOD Heatmap", "Ray-Cone Mip Heatmap"};
+                            static constexpr const char* kNames[5] = {
+                                "OFF (PBR)", "Cluster-DAG LOD Heatmap", "Cluster-ID Meshlets", "Ray-Cone Mip Heatmap", "Skeleton Update Rate"
+                            };
                             std::cout << "[DemoCamera] LOD Debug -> " << kNames[next] << "\n";
                         }
                     }

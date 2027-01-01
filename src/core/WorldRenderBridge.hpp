@@ -1,9 +1,11 @@
 #pragma once
 
 #include "Global.hpp"
+#include "Constant.hpp"
 #include "Channel.hpp"
 #include "TripleBuffer.hpp"
 #include "InputChannel.hpp"
+#include "AnimationLibrary.hpp"
 #include "flecs.h"
 
 namespace Lynn {
@@ -23,6 +25,23 @@ namespace Lynn {
         enum class WorldRole : uint8_t {
             Game = 0,
             Loading = 1
+        };
+
+        // Pre-allocated lock-free snapshot slot for parallel multi-threaded ECS pose evaluation!
+        struct SkeletonPoseSnapshot {
+            std::vector<EcsRequest::UpdateSkeletonPose> headers;
+            std::vector<NodePose>                       poses;
+            std::atomic<uint32_t>                       headerCursor{0u};
+            std::atomic<uint32_t>                       poseCursor{0u};
+            uint32_t                                    headerCount{0u};
+            uint32_t                                    poseCount{0u};
+
+            SkeletonPoseSnapshot()
+                : headers(MAX_SKELETONS),
+                  poses(MAX_SKELETON_POSES_PER_FRAME) {}
+
+            SkeletonPoseSnapshot(const SkeletonPoseSnapshot&) = delete;
+            SkeletonPoseSnapshot& operator=(const SkeletonPoseSnapshot&) = delete;
         };
 
         class WorldActionQueue {
@@ -61,6 +80,8 @@ namespace Lynn {
             Channel channel{};
             TripleBuffer<std::vector<EcsRequest::UpdateTransform>> transformTripleBuffer{};
             TripleBuffer<std::vector<EcsRequest::UpdateMeshTransform>> meshTransformTripleBuffer{};
+            TripleBuffer<SkeletonPoseSnapshot> skeletonPoseTripleBuffer{};
+            AnimationLibrary animationLibrary{};
             InputChannel inputChannel{};
             WorldActionQueue worldActions{};
 
@@ -91,9 +112,10 @@ namespace Lynn {
         }
 
         inline void SetThreadActiveBridge(WorldRenderBridge* bridge) {
-            gThreadBridge = bridge;
-            gThreadChannel = bridge ? &bridge->channel : nullptr;
-            gThreadInputChannel = bridge ? &bridge->inputChannel : nullptr;
+            gThreadBridge           = bridge;
+            gThreadChannel          = bridge ? &bridge->channel : nullptr;
+            gThreadInputChannel     = bridge ? &bridge->inputChannel : nullptr;
+            gThreadAnimationLibrary = bridge ? &bridge->animationLibrary : nullptr;
         }
 
         inline void SetInputRoutingBridges(WorldRenderBridge* game, WorldRenderBridge* loading = nullptr) {
@@ -102,6 +124,7 @@ namespace Lynn {
             st.loadingBridge.store(loading, std::memory_order_release);
             gDefaultChannel.store(game ? &game->channel : nullptr, std::memory_order_release);
             gDefaultInputChannel.store(game ? &game->inputChannel : nullptr, std::memory_order_release);
+            gDefaultAnimationLibrary.store(game ? &game->animationLibrary : nullptr, std::memory_order_release);
         }
 
         inline InputChannel& GetActiveInputChannel() {
@@ -124,6 +147,10 @@ namespace Lynn {
             }
             if (gThreadBridge) return *gThreadBridge;
             return GetDefaultBridge();
+        }
+
+        inline AnimationLibrary& GetAnimationLibrary(const flecs::world& world) {
+            return GetBridge(world).animationLibrary;
         }
 
         inline InputChannel& GetInputChannel(const flecs::world& world) {

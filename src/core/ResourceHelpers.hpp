@@ -9,7 +9,7 @@
 
 namespace Lynn::Assets {
 
-    // Saves and restores flecs::world scope so named assets ("MeshPipe::Basic", "Mesh::Cube", etc.)
+    // Saves and restores flecs::world scope so named assets ("MeshPipe::Basic", "SkeletonPipe::Simple", etc.)
     // always resolve from root scope even when called inside a Flecs module constructor!
     struct ScopedRootScope {
         flecs::world& world;
@@ -20,10 +20,11 @@ namespace Lynn::Assets {
         ScopedRootScope& operator=(const ScopedRootScope&) = delete;
     };
 
+    // ---- MeshPipe & SkeletonPipe (unified RT pipeline/SBT, 1:1 LuEngine Parity) ----
     inline flecs::entity registerMeshPipe(
         flecs::world& world,
         const std::string& name,
-        const RayTracingMeshPipelineConfig& config) {
+        const RayTracingMeshPipelineConfig& config = {.closestHitShader = "shader/mesh_basic.rchit.spv"}) {
         ScopedRootScope root(world);
         flecs::entity e = world.entity(name.c_str());
         GetChannel(world).send(EcsRequest::RegisterMeshPipe{e.id(), config});
@@ -37,6 +38,43 @@ namespace Lynn::Assets {
             GetChannel(world).send(EcsRequest::UnregisterMeshPipe{e.id()});
             e.destruct();
         }
+    }
+
+    // Because GPU compute skinning writes standard 64-byte Vertex::Mesh into the CLAS ring,
+    // SkeletonPipe shares the exact unified RayTracingMeshPipelineConfig & SBT with MeshPipe!
+    inline flecs::entity registerSkeletonPipe(
+        flecs::world& world,
+        const std::string& name,
+        const RayTracingMeshPipelineConfig& config = {.closestHitShader = "shader/mesh_basic.rchit.spv"}) {
+        return registerMeshPipe(world, name, config);
+    }
+
+    inline void unregisterSkeletonPipe(flecs::world& world, const std::string& name) {
+        unregisterMeshPipe(world, name);
+    }
+
+    // Look up a skeleton node index by name (for rigid bone attachments via Component::SkeletonMesh::nodeIndex).
+    inline uint32_t skeletonNode(
+        const flecs::world& world,
+        const std::string& skeletonName,
+        const std::string& nodeName) {
+        const Core::SkeletonAsset* sk = Core::GetAnimationLibrary(world).findSkeleton(skeletonName);
+        LYNN_ASSERT(sk != nullptr, "Assets", "skeletonNode", "Unknown skeleton: " + skeletonName);
+        const uint32_t idx = sk->findNode(nodeName);
+        LYNN_ASSERT(idx != UINT32_MAX, "Assets", "skeletonNode",
+            "Unknown node '" + nodeName + "' in skeleton '" + skeletonName + "'.");
+        return idx;
+    }
+
+    inline uint32_t skeletonNode(
+        const std::string& skeletonName,
+        const std::string& nodeName) {
+        const Core::SkeletonAsset* sk = Core::GetAnimationLibrary().findSkeleton(skeletonName);
+        LYNN_ASSERT(sk != nullptr, "Assets", "skeletonNode", "Unknown skeleton: " + skeletonName);
+        const uint32_t idx = sk->findNode(nodeName);
+        LYNN_ASSERT(idx != UINT32_MAX, "Assets", "skeletonNode",
+            "Unknown node '" + nodeName + "' in skeleton '" + skeletonName + "'.");
+        return idx;
     }
 
     inline flecs::entity registerDeformPipe(

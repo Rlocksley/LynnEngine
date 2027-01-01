@@ -46,8 +46,28 @@ namespace Lynn::Core {
         }
 
         bool hasAllRequiredFeatures(VkPhysicalDevice device) {
+            VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV serFeat{};
+            serFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
+
+            VkPhysicalDevicePartitionedAccelerationStructureFeaturesNV ptlasFeat{};
+            ptlasFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV;
+            ptlasFeat.pNext = &serFeat;
+
+            VkPhysicalDeviceClusterAccelerationStructureFeaturesNV clasFeat{};
+            clasFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_FEATURES_NV;
+            clasFeat.pNext = &ptlasFeat;
+
+            VkPhysicalDeviceRayTracingPositionFetchFeaturesKHR posFetchFeat{};
+            posFetchFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_POSITION_FETCH_FEATURES_KHR;
+            posFetchFeat.pNext = &clasFeat;
+
+            VkPhysicalDeviceRayTracingMaintenance1FeaturesKHR rtMaint1Feat{};
+            rtMaint1Feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MAINTENANCE_1_FEATURES_KHR;
+            rtMaint1Feat.pNext = &posFetchFeat;
+
             VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat{};
             rayQueryFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+            rayQueryFeat.pNext = &rtMaint1Feat;
 
             VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipeFeat{};
             rtPipeFeat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
@@ -81,12 +101,19 @@ namespace Lynn::Core {
                    vk12.descriptorBindingPartiallyBound &&
                    vk12.scalarBlockLayout &&
                    vk12.timelineSemaphore &&
+                   vk12.shaderInt8 &&
+                   vk12.storageBuffer8BitAccess &&
                    vk13.dynamicRendering &&
                    vk13.synchronization2 &&
                    vk13.maintenance4 &&
                    accelFeat.accelerationStructure &&
                    rtPipeFeat.rayTracingPipeline &&
-                   rayQueryFeat.rayQuery;
+                   rayQueryFeat.rayQuery &&
+                   rtMaint1Feat.rayTracingMaintenance1 &&
+                   posFetchFeat.rayTracingPositionFetch &&
+                   clasFeat.clusterAccelerationStructure &&
+                   ptlasFeat.partitionedAccelerationStructure &&
+                   serFeat.rayTracingInvocationReorder;
         }
 
         bool hasSurfaceSupport(VkPhysicalDevice device) {
@@ -194,7 +221,7 @@ namespace Lynn::Core {
 
         LYNN_ASSERT(bestDevice != VK_NULL_HANDLE,
             "PhysicalDevice", "pickPhysicalDevice",
-            "No GPU supports Vulkan 1.3 + VK_KHR_ray_tracing_pipeline + VK_KHR_acceleration_structure + VK_KHR_ray_query.");
+            "No GPU supports Vulkan 1.3 + CLAS (VK_NV_cluster_acceleration_structure) + PTLAS (VK_NV_partitioned_acceleration_structure) + SER + PositionFetch.");
 
         vkPhysicalDevice = bestDevice;
         queueFamilyIndex = bestQueue;
@@ -202,8 +229,17 @@ namespace Lynn::Core {
 
         vkGetPhysicalDeviceMemoryProperties(vkPhysicalDevice, &vkPhysicalDeviceMemoryProperties);
 
+        serProps = {};
+        serProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV;
+        ptlasProps = {};
+        ptlasProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_PROPERTIES_NV;
+        ptlasProps.pNext = &serProps;
+        clasProps = {};
+        clasProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CLUSTER_ACCELERATION_STRUCTURE_PROPERTIES_NV;
+        clasProps.pNext = &ptlasProps;
         rtPipelineProps = {};
         rtPipelineProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
+        rtPipelineProps.pNext = &clasProps;
         accelStructProps = {};
         accelStructProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
         accelStructProps.pNext = &rtPipelineProps;
@@ -220,10 +256,16 @@ namespace Lynn::Core {
         LYNN_LOGI("PhysicalDevice", "picked",
             std::string(vkPhysicalDeviceProperties.deviceName) +
             " | handleSize=" + std::to_string(rtPipelineProps.shaderGroupHandleSize) +
-            " handleAlign=" + std::to_string(rtPipelineProps.shaderGroupHandleAlignment) +
             " baseAlign=" + std::to_string(rtPipelineProps.shaderGroupBaseAlignment) +
             " scratchAlign=" + std::to_string(accelStructProps.minAccelerationStructureScratchOffsetAlignment) +
-            " maxRecursion=" + std::to_string(rtPipelineProps.maxRayRecursionDepth) +
+            " | CLAS(maxV=" + std::to_string(clasProps.maxVerticesPerCluster) +
+            ",maxT=" + std::to_string(clasProps.maxTrianglesPerCluster) +
+            ",cAlign=" + std::to_string(clasProps.clusterByteAlignment) +
+            ",tAlign=" + std::to_string(clasProps.clusterTemplateByteAlignment) +
+            ",bAlign=" + std::to_string(clasProps.clusterBottomLevelByteAlignment) +
+            ",sAlign=" + std::to_string(clasProps.clusterScratchByteAlignment) + ")" +
+            " | PTLAS(maxPart=" + std::to_string(ptlasProps.maxPartitionCount) + ")" +
+            " | SER(hint=" + std::to_string(static_cast<uint32_t>(serProps.rayTracingInvocationReorderReorderingHint)) + ")" +
             " pipelineLibrary=" + (supportsPipelineLibrary ? "YES" : "NO"));
         #endif
     }

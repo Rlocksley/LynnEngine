@@ -27,7 +27,14 @@ for %%F in (
     mesh_alpha.rahit
     transform_transfer.comp
     mesh_transfer.comp
-    tlas_build_instances.comp
+    clas_patch_addrs.comp
+    clas_cut_static.comp
+    clas_scatter_blas_addrs.comp
+    deform_gather_clusters.comp
+    skeleton_pose.comp
+    skeleton_lod_cut.comp
+    skeleton_skin_clusters.comp
+    ptlas_build_instances.comp
     post_tonemap.vert
     post_tonemap.frag
     bloom_downsample.comp
@@ -47,7 +54,7 @@ for %%F in (
     deform_water.rchit
 ) do (
     echo Compiling %%F ...
-    "%GLSLC%" --target-env=vulkan1.3 -I "%DIR%" "%DIR%\%%F" -o "%DIR%\%%F.spv"
+    "%GLSLC%" --target-env=vulkan1.3 --target-spv=spv1.6 -I "%DIR%" "%DIR%\%%F" -o "%DIR%\%%F.spv"
     if errorlevel 1 (
         echo FAILED: %%F
         set "FAILED=1"

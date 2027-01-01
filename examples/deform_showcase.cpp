@@ -198,12 +198,12 @@ namespace {
             std::cout << "[DeformShowcase] Subrange Pole+Banner mesh: rigid=" << poleBannerData.rigidVertexCount
                       << " verts, cloth subrange=[" << bannerSubOff << " .. +" << bannerSubCnt << ")\n";
             auto mPoleBanner = Assets::registerMeshGeometry(
-                world, "Mesh::PoleAndBanner", std::move(poleBannerData.mesh.vertices), std::move(poleBannerData.mesh.indices), false);
+                world, "Mesh::PoleAndBanner", std::move(poleBannerData.mesh.vertices), std::move(poleBannerData.mesh.indices), true);
 
             // High-poly smooth torus & sphere for automatic GPU normal/tangent recompute hero!
             auto heroTorusData = Proc::createBeveledTorus(2.45f, 0.62f, 84u, 28u, false);
             auto mHeroTorus = Assets::registerMeshGeometry(
-                world, "Mesh::MorphHeroTorus", std::move(heroTorusData.vertices), std::move(heroTorusData.indices), false);
+                world, "Mesh::MorphHeroTorus", std::move(heroTorusData.vertices), std::move(heroTorusData.indices), true);
 
             auto mOrb = Assets::registerMeshGeometry(
                 world, "Mesh::OrbSphere", Shape::createSphere(0.72f, 36u, 22u).vertices, Shape::createSphere(0.72f, 36u, 22u).indices);
@@ -274,7 +274,7 @@ namespace {
                 .enableDistanceCulling = true,
                 .lodBias               = 0.0f,
                 .lodHysteresis         = 0.12f,
-                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 2u))
+                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 4u))
             };
 
             // MODE A — Shared Asset Deformer directly on GeometryEntity mWater!
@@ -517,9 +517,11 @@ namespace {
                                   << (st.periodicRebuild ? "Periodic Full Rebuild (every 60f)" : "Pure MODE_UPDATE_KHR Refit") << "\n";
                     }
                     if (input.wasKeyPressedThisFrame(KeyCode::keyV)) {
-                        const uint32_t next = (static_cast<uint32_t>(st.rtCfg.lodDebugMode) + 1u) % 3u;
+                        const uint32_t next = (static_cast<uint32_t>(st.rtCfg.lodDebugMode) + 1u) % 5u;
                         st.rtCfg.lodDebugMode = static_cast<LodDebugMode>(next);
-                        static constexpr const char* kNames[3] = {"OFF (PBR)", "Geometry LOD Heatmap", "Ray-Cone Mip Heatmap"};
+                        static constexpr const char* kNames[5] = {
+                            "OFF (PBR)", "Cluster-DAG LOD Heatmap", "Cluster-ID Meshlets", "Ray-Cone Mip Heatmap", "Skeleton Update Rate"
+                        };
                         std::cout << "[DeformShowcase] Debug View -> " << kNames[next] << "\n";
                         rtDirty = true;
                     }
@@ -607,7 +609,7 @@ int main(int argc, char** argv) {
         .enableDistanceCulling = true,
         .lodBias               = 0.0f,
         .lodHysteresis         = 0.12f,
-        .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 2u))
+        .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 4u))
     };
 
     App app("LynnEngine — GPU Compute Mesh Deformation & BLAS Refit Showcase", width, height, sceneCfg);

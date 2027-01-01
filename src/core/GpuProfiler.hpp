@@ -96,12 +96,12 @@ namespace Lynn::Core {
             char buf[192];
             if (smoothed_.deformMs >= 0.005) {
                 std::snprintf(buf, sizeof(buf),
-                    "GPU: %.2fms (Up:%.2f Def:%.2f BLAS:%.2f TLAS:%.2f RT:%.2f Tone:%.2f)",
+                    "GPU: %.2fms (Up:%.2f Def:%.2f CLAS:%.2f PTLAS:%.2f RT:%.2f Tone:%.2f)",
                     smoothed_.totalMs, smoothed_.uploadMs, smoothed_.deformMs, smoothed_.blasMs,
                     smoothed_.tlasMs, smoothed_.traceRaysMs, smoothed_.toneMapMs);
             } else {
                 std::snprintf(buf, sizeof(buf),
-                    "GPU: %.2fms (Up:%.2f BLAS:%.2f TLAS:%.2f RT:%.2f Tone:%.2f)",
+                    "GPU: %.2fms (Up:%.2f CLAS:%.2f PTLAS:%.2f RT:%.2f Tone:%.2f)",
                     smoothed_.totalMs, smoothed_.uploadMs, smoothed_.blasMs,
                     smoothed_.tlasMs, smoothed_.traceRaysMs, smoothed_.toneMapMs);
             }

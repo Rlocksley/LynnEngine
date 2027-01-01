@@ -11,13 +11,12 @@
 #include "TexturePackage.hpp"
 #include "GeometryPackage.hpp"
 #include "MeshPackage.hpp"
-#include "AccelerationStructurePackage.hpp"
+#include "ClasPtlasPackage.hpp"
 #include "PipelineConfig.hpp"
 #include "DeformDesc.hpp"
 #include "flecs.h"
 
 #include <array>
-#include <deque>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -32,21 +31,21 @@ namespace Lynn::Core {
 
     // 208-byte naturally aligned GPU descriptor matching shader/lynn_deform_common.glsl
     struct DeformTargetGpu {
-        uint64_t  restVertexAddress{0u};                  // offset   0 ( 8 B)
-        uint64_t  prevVertexAddress{0u};                  // offset   8 ( 8 B)
-        uint64_t  outVertexAddress{0u};                   // offset  16 ( 8 B)
-        uint64_t  indexAddress{0u};                       // offset  24 ( 8 B)
-        uint64_t  auxAddress{0u};                         // offset  32 ( 8 B)
-        uint32_t  vertexCount{0u};                        // offset  40 ( 4 B)
-        uint32_t  indexCount{0u};                         // offset  44 ( 4 B)
-        uint32_t  subrangeOffset{0u};                     // offset  48 ( 4 B)
-        uint32_t  subrangeCount{0u};                      // offset  52 ( 4 B)
-        uint32_t  maskTextureId{INVALID_INDEX};           // offset  56 ( 4 B)
-        uint32_t  auxElementCount{0u};                    // offset  60 ( 4 B)
-        uint32_t  flags{0u};                              // offset  64 ( 4 B)
-        uint32_t  simStepIndex{0u};                       // offset  68 ( 4 B)
-        glm::vec2 gridDims{0.0f, 0.0f};                   // offset  72 ( 8 B)
-        glm::vec4 params[MAX_DEFORM_PARAMS]{};            // offset  80 (128 B)
+        uint64_t  restVertexAddress{0u};
+        uint64_t  prevVertexAddress{0u};
+        uint64_t  outVertexAddress{0u};
+        uint64_t  indexAddress{0u};
+        uint64_t  auxAddress{0u};
+        uint32_t  vertexCount{0u};
+        uint32_t  indexCount{0u};
+        uint32_t  subrangeOffset{0u};
+        uint32_t  subrangeCount{0u};
+        uint32_t  maskTextureId{INVALID_INDEX};
+        uint32_t  auxElementCount{0u};
+        uint32_t  flags{0u};
+        uint32_t  simStepIndex{0u};
+        glm::vec2 gridDims{0.0f, 0.0f};
+        glm::vec4 params[MAX_DEFORM_PARAMS]{};
     };
     static_assert(offsetof(DeformTargetGpu, params) == 80);
     static_assert(sizeof(DeformTargetGpu) == 208);
@@ -63,6 +62,7 @@ namespace Lynn::Core {
     };
     static_assert(sizeof(DeformPushConstants) == 32);
 
+    // 100% CLAS Cluster-Template-backed GPU Compute Mesh Deformation package (zero KHR BLAS code!).
     class DeformPackage {
     public:
         using TargetEntity = flecs::entity_t;
@@ -79,11 +79,9 @@ namespace Lynn::Core {
         DeformPackage(const DeformPackage&) = delete;
         DeformPackage& operator=(const DeformPackage&) = delete;
 
-        // DeformPipe registration (parallels RayTracingPipelinePackage::registerMeshPipe)
         void registerDeformPipe(PipeEntity entity, const DeformPipeConfig& config);
         void unregisterDeformPipe(PipeEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue);
 
-        // Attach / Update / Detach deformers on EITHER a GeometryEntity (shared asset) OR a Mesh entity (unique instance!)
         void attachOrUpdateDeformer(
             TargetEntity targetEntity,
             bool isMeshInstance,
@@ -91,7 +89,7 @@ namespace Lynn::Core {
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
 
         void updateAuxData(TargetEntity targetEntity, uint32_t byteOffset, std::vector<uint8_t> bytes);
@@ -101,17 +99,16 @@ namespace Lynn::Core {
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
 
-        // Lifecycle hooks invoked from RenderScene::processEcsRequests()
         void onMeshCreated(
             flecs::entity_t meshEntity,
             GeometryInfoId assetGeoId,
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
 
         void onMeshDestroyed(
@@ -119,7 +116,7 @@ namespace Lynn::Core {
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
 
         void onGeometryUnregistered(
@@ -127,34 +124,29 @@ namespace Lynn::Core {
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
 
-        // Completes deferred second-frame initialization (frameIndex slot) cleanly after fence wait!
-        void processPendingFrameInits(
-            uint32_t frameIndex,
-            GeometryPackage& geometries,
-            AccelerationStructurePackage& accelStruct);
-
+        void processPendingFrameInits(uint32_t frameIndex);
         void updateTextureDescriptors(uint32_t frameIndex);
 
-        // Stage 0: 1-time Rest -> Out[frameIndex] copies, Aux buffer zero-init, and Aux staging uploads.
         void recordStagingUploads(
             uint32_t frameIndex,
             const GeometryPackage& geometries,
             const Command& cmd);
 
         // Stage 2: Runs active Compute DeformPasses + optional built-in GPU Normal/Tangent recompute.
-        // Populates refitRequests for Stage 3B dynamic BLAS updates.
-        const std::vector<BlasRefitRequest>& recordDeformations(
+        // Returns DeformClasBuildRequests for ClasPtlasPackage::recordDeformClusterGather().
+        const std::vector<DeformClasBuildRequest>& recordDeformations(
             uint32_t frameIndex,
             float elapsedTime,
             float deltaTime,
             const TexturePackage& textures,
-            const AccelerationStructurePackage& accelStruct,
+            const ClasPtlasPackage& clasPtlas,
             const Command& cmd);
 
         bool hasActiveDeformers() const { return activeDeformerCount_ > 0u; }
+        bool hasPendingStaging(uint32_t frameIndex) const { return !frameAuxStaging_[frameIndex].empty(); }
         bool ranDeformationThisFrame() const { return ranDeformationThisFrame_; }
 
     private:
@@ -164,37 +156,35 @@ namespace Lynn::Core {
             bool alive{false};
         };
 
-        struct TierSlot {
-            GeometryInfoId baseGeoId{INVALID_INDEX};            // Asset LOD id (shared) OR forked LOD id (instance)
-            VertexRange    restRange{};                         // Immutable rest-pose range in GeometryPackage
-            GeometryInfo   templateInfo{};                      // Snapshot of immutable rest-pose GeometryInfo
-            std::array<VertexRange, MAX_FRAMES_IN_FLIGHT>    outRanges{};
-            std::array<GeometryInfoId, MAX_FRAMES_IN_FLIGHT> frameGeoIds{INVALID_INDEX, INVALID_INDEX};
-            std::array<bool, MAX_FRAMES_IN_FLIGHT>           slotAllocated{};
-            std::array<bool, MAX_FRAMES_IN_FLIGHT>           slotCopied{};
-            std::array<bool, MAX_FRAMES_IN_FLIGHT>           blasQueued{};
-            uint32_t       gpuTargetSlot{INVALID_INDEX};        // Slot in targetGpuBuffer_
-            uint32_t       simStepIndex{0u};
-            uint32_t       graceFrames{MAX_FRAMES_IN_FLIGHT + 2u};
-        };
-
         struct DeformGroup {
-            TargetEntity targetEntity{0u};
-            bool         isMeshInstance{false};
-            GeometryInfoId originalAssetGeoId{INVALID_INDEX};   // Only used when isMeshInstance == true
-            DeformerDesc desc{};
-            std::vector<TierSlot> tiers{};                      // 1..MAX_GEOMETRY_LODS
+            TargetEntity   targetEntity{0u};
+            bool           isMeshInstance{false};
+            uint32_t       meshId{INVALID_INDEX};
+            GeometryInfoId geoInfoId{INVALID_INDEX};
+            VertexRange    restSourceRange{};
+            uint64_t       restSourceVertexAddr{0u};
+            uint64_t       restSourceIndexAddr{0u};
+            uint32_t       sourceVertexCount{0u};
+            uint32_t       sourceIndexCount{0u};
+            DeformerDesc   desc{};
+            std::array<VertexRange, MAX_FRAMES_IN_FLIGHT> outRanges{};
+            std::array<bool, MAX_FRAMES_IN_FLIGHT>        slotAllocated{};
+            std::array<bool, MAX_FRAMES_IN_FLIGHT>        slotCopied{};
+            uint32_t       gpuTargetSlot{INVALID_INDEX};
+            uint32_t       simStepIndex{0u};
+            uint32_t       lastWrittenFrame{0u};
+            uint32_t       pausedRefreshCounter{0u};
+            uint32_t       graceFrames{MAX_FRAMES_IN_FLIGHT + 2u};
             std::shared_ptr<Buffer<uint8_t>> auxBuffer{};
-            uint32_t     auxSizeBytes{0u};
-            bool         auxNeedsZeroInit{false};
-            bool         alive{false};
+            uint32_t       auxSizeBytes{0u};
+            bool           auxNeedsZeroInit{false};
+            bool           alive{false};
         };
 
         struct PendingRestCopy {
-            VertexRange srcRestRange{};
-            VertexRange dstOutRange{};
+            VertexRange  srcRestRange{};
+            VertexRange  dstOutRange{};
             TargetEntity groupEntity{0u};
-            uint32_t     tierIndex{0u};
         };
 
         struct PendingAuxUpload {
@@ -205,31 +195,24 @@ namespace Lynn::Core {
 
         uint32_t allocateGpuTargetSlot();
         void freeGpuTargetSlot(uint32_t slot);
-        void ensureNormalAccumCapacity(uint32_t vertexCount, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue);
-        void initTierFrameSlot(
-            DeformGroup& group,
-            uint32_t tierIdx,
-            uint32_t frameIndex,
-            GeometryPackage& geometries,
-            AccelerationStructurePackage& accelStruct);
+        void initGroupFrameSlot(DeformGroup& group, uint32_t frameIndex);
         void createGroupInternal(
             TargetEntity targetEntity,
             bool isMeshInstance,
-            GeometryInfoId assetBaseGeoId,
+            GeometryInfoId assetGeoId,
             const DeformerDesc& desc,
             uint32_t frameIndex,
             GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue);
         void destroyGroupInternal(
             DeformGroup& group,
             uint32_t frameIndex,
-            GeometryPackage& geometries,
             MeshPackage& meshes,
-            AccelerationStructurePackage& accelStruct,
+            ClasPtlasPackage& clasPtlas,
             DeferredDeletionQueue& deletionQueue,
-            bool restoreMeshGeo);
+            bool restoreMeshFlag);
 
         uint32_t maxDeformTargets_{0u};
         uint32_t nextGpuTargetSlot_{0u};
@@ -237,14 +220,12 @@ namespace Lynn::Core {
         uint32_t activeDeformerCount_{0u};
         bool     ranDeformationThisFrame_{false};
 
-        // Per-frame double-buffered output vertex arena (100% SyncVal-isolated across frames!)
-        uint32_t                       normalAccumVertexCap_{262144u};
+        uint32_t normalAccumVertexCap_{262144u};
         std::array<BufferRanges<Vertex::Mesh>, MAX_FRAMES_IN_FLIGHT> outVertexBuffers_;
         BufferHostGpu<DeformTargetGpu> targetGpuBuffer_;
         BufferGpu<int32_t>             normalAccumBuffer_;
         std::shared_ptr<Buffer<uint8_t>> dummyAuxBuffer_;
 
-        // Shared DescriptorSet for EVERY DeformPipe + Built-in Auto-Normal Recompute Pipelines
         DescriptorSet   deformDescrSet_;
         ComputePipeline normalsAccumPipe_;
         ComputePipeline normalsFinishPipe_;
@@ -256,7 +237,7 @@ namespace Lynn::Core {
         std::array<std::vector<PendingRestCopy>, MAX_FRAMES_IN_FLIGHT> pendingRestCopies_;
         std::vector<PendingAuxUpload> pendingAuxUploads_;
         std::array<std::vector<BufferInterface<uint8_t>>, MAX_FRAMES_IN_FLIGHT> frameAuxStaging_;
-        std::vector<BlasRefitRequest> frameRefitRequests_;
+        std::vector<DeformClasBuildRequest> frameClasRequests_;
     };
 
 } // namespace Lynn::Core

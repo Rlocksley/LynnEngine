@@ -10,12 +10,13 @@ namespace Lynn::Core {
         uint32_t maxSamplers,
         uint32_t maxStorageImages,
         uint32_t maxAccelStructs) {
-        std::array<VkDescriptorPoolSize, 5> sizes{};
-        sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,              std::max(1u, maxUniforms)};
-        sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,              std::max(1u, maxStorages)};
-        sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,      std::max(1u, maxSamplers)};
-        sizes[3] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,               std::max(1u, maxStorageImages)};
-        sizes[4] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,  std::max(1u, maxAccelStructs)};
+        std::array<VkDescriptorPoolSize, 6> sizes{};
+        sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,                         std::max(1u, maxUniforms)};
+        sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,                         std::max(1u, maxStorages)};
+        sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,                 std::max(1u, maxSamplers)};
+        sizes[3] = {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,                          std::max(1u, maxStorageImages)};
+        sizes[4] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,             std::max(1u, maxAccelStructs)};
+        sizes[5] = {VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV,  std::max(1u, maxAccelStructs)};
 
         VkDescriptorPoolCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;

@@ -42,7 +42,7 @@ namespace Lynn::Core {
 
     void RayTracingPipelinePackage::loadOrCreatePipelineCache() {
         std::vector<char> cacheData;
-        std::ifstream f("pipeline_cache.bin", std::ios::binary | std::ios::ate);
+        std::ifstream f("pipeline_cache_clas.bin", std::ios::binary | std::ios::ate);
         if (f.is_open()) {
             const auto sz = f.tellg();
             if (sz > 0) {
@@ -72,7 +72,7 @@ namespace Lynn::Core {
         if (vkGetPipelineCacheData(vkDevice, pipelineCache_, &sz, nullptr) == VK_SUCCESS && sz > 0) {
             std::vector<char> data(sz);
             if (vkGetPipelineCacheData(vkDevice, pipelineCache_, &sz, data.data()) == VK_SUCCESS) {
-                std::ofstream out("pipeline_cache.bin", std::ios::binary | std::ios::trunc);
+                std::ofstream out("pipeline_cache_clas.bin", std::ios::binary | std::ios::trunc);
                 if (out.is_open()) out.write(data.data(), static_cast<std::streamsize>(sz));
             }
         }
@@ -81,7 +81,7 @@ namespace Lynn::Core {
     }
 
     void RayTracingPipelinePackage::buildDescriptorSet(
-        const std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT>& tlasArray,
+        const std::array<VkDeviceAddress, MAX_FRAMES_IN_FLIGHT>& ptlasAddresses,
         const VkImageView& hdrImageView,
         const CameraPackage& camera,
         const TransformPackage& transforms,
@@ -89,15 +89,16 @@ namespace Lynn::Core {
         const GeometryPackage& geometries,
         const LightPackage& lights,
         const TexturePackage& textures,
-        const IBufferResource& meshLodRuntimeBuffer) {
+        const IBufferResource& clasGlobalsUbo) {
         const VkShaderStageFlags allRtStages =
             VK_SHADER_STAGE_RAYGEN_BIT_KHR |
             VK_SHADER_STAGE_MISS_BIT_KHR |
             VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
             VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
 
+        (void)ptlasAddresses;
         rtDescrSet_
-            .addAccelerationStructurePerFrame(0u, tlasArray,
+            .addUniformBuffer(0u, clasGlobalsUbo,
                 VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR)
             .addStorageImage(1u, hdrImageView, VK_IMAGE_LAYOUT_GENERAL, VK_SHADER_STAGE_RAYGEN_BIT_KHR)
             .addUniformBuffer(2u, camera.getCameraBuffer(), allRtStages)
@@ -109,7 +110,7 @@ namespace Lynn::Core {
             .addStorageBuffer(6u, lights.getLightBuffer(),
                 VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR | VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR)
             .addTextureVector(7u, textures.getTextures(), textures.getMaxTextures(), allRtStages, true)
-            .addStorageBuffer(8u, meshLodRuntimeBuffer,
+            .addStorageBuffer(8u, geometries.getClusterNodeBuffer(),
                 VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR)
             .addPushConstantRange(allRtStages, 0u, sizeof(RtPushConstants))
             .build();
@@ -261,8 +262,13 @@ namespace Lynn::Core {
         iface.maxPipelineRayPayloadSize = sizeof(RayPayloadAbi);
         iface.maxPipelineRayHitAttributeSize = sizeof(glm::vec2);
 
+        VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV clasInfo{};
+        clasInfo.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV;
+        clasInfo.allowClusterAccelerationStructure = VK_TRUE;
+
         VkRayTracingPipelineCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+        ci.pNext = &clasInfo;
         ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
         ci.stageCount = static_cast<uint32_t>(stages.size());
         ci.pStages = stages.data();
@@ -330,8 +336,13 @@ namespace Lynn::Core {
         iface.maxPipelineRayPayloadSize = sizeof(RayPayloadAbi);
         iface.maxPipelineRayHitAttributeSize = sizeof(glm::vec2);
 
+        VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV clasInfo{};
+        clasInfo.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV;
+        clasInfo.allowClusterAccelerationStructure = VK_TRUE;
+
         VkRayTracingPipelineCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+        ci.pNext = &clasInfo;
         ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
         ci.stageCount = static_cast<uint32_t>(stages.size());
         ci.pStages = stages.data();
@@ -382,8 +393,13 @@ namespace Lynn::Core {
         iface.maxPipelineRayPayloadSize = sizeof(RayPayloadAbi);
         iface.maxPipelineRayHitAttributeSize = sizeof(glm::vec2);
 
+        VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV clasInfo{};
+        clasInfo.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV;
+        clasInfo.allowClusterAccelerationStructure = VK_TRUE;
+
         VkRayTracingPipelineCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+        ci.pNext = &clasInfo;
         ci.maxPipelineRayRecursionDepth = recursionDepth;
         ci.pLibraryInfo = &libInfo;
         ci.pLibraryInterface = &iface;
@@ -462,8 +478,13 @@ namespace Lynn::Core {
             groups.push_back(shdG);
         }
 
+        VkRayTracingPipelineClusterAccelerationStructureCreateInfoNV clasInfo{};
+        clasInfo.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CLUSTER_ACCELERATION_STRUCTURE_CREATE_INFO_NV;
+        clasInfo.allowClusterAccelerationStructure = VK_TRUE;
+
         VkRayTracingPipelineCreateInfoKHR ci{};
         ci.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+        ci.pNext = &clasInfo;
         ci.stageCount = static_cast<uint32_t>(stages.size());
         ci.pStages = stages.data();
         ci.groupCount = static_cast<uint32_t>(groups.size());

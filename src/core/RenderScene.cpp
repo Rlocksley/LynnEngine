@@ -23,6 +23,27 @@ namespace Lynn::Core {
             dep.pMemoryBarriers    = &mb;
             vkCmdPipelineBarrier2(cmd, &dep);
         }
+
+        Material buildGpuMaterial(const EcsRequest::MaterialData& m, const TexturePackage& textures) {
+            uint32_t texIds[8]{
+                INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX,
+                INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX
+            };
+            for (uint32_t i = 0u; i < Component::Material::MAX_TEXTURES; ++i) {
+                if (m.textures[i] != 0u) {
+                    texIds[i] = textures.getTextureId(m.textures[i]);
+                }
+            }
+            return Material(
+                texIds,
+                m.albedo,
+                m.ambient,
+                m.emission,
+                m.specularColor,
+                glm::vec4(m.roughness, m.metallic, m.ior, m.reflectivity),
+                glm::vec4(m.clearcoat, m.clearcoatRoughness, m.anisotropy, m.subsurface),
+                glm::vec4(m.uvScale.x, m.uvScale.y, m.detailUvScale, m.normalStrength));
+        }
     }
 
     RenderScene::RenderScene(const RenderSceneConfig& config, WorldRenderBridge& bridge)
@@ -53,12 +74,9 @@ namespace Lynn::Core {
         ScopedDescriptorPool scope(descriptorPool_.get());
         auto& p = *packages_;
 
-        // 1. Read back completed BLAS compaction size queries, LOD telemetry, & active deformer bitmask from MAX_FRAMES_IN_FLIGHT ago
-        const bool compactionChanged = p.accelStruct.processCompactionReadbacks(
-            frameIndex, p.geometries, deletionQueue_);
-        p.accelStruct.processLodTelemetryReadback(frameIndex);
-        p.accelStruct.processDeformActiveBitsReadback(frameIndex);
-        p.deform.processPendingFrameInits(frameIndex, p.geometries, p.accelStruct);
+        // 1. Read back completed zero-stall CLAS/PTLAS telemetry & active deformer bitmask from MAX_FRAMES_IN_FLIGHT ago
+        p.clasPtlas.processTelemetryReadbacks(frameIndex);
+        p.deform.processPendingFrameInits(frameIndex);
 
         // 2. Drain atomically transferred ECS commands (transferred at end of each ECS tick)
         auto reqs = bridge_->channel.drain(maxRequests);
@@ -90,34 +108,67 @@ namespace Lynn::Core {
                         : IDENTITY_TRANSFORM_ID;
                     const uint32_t pipeId = p.rtPipeline.getMeshPipeId(r.pipe);
                     const uint32_t geoId  = p.geometries.getGeometryInfoId(r.mesh);
+                    const Material gpuMat = buildGpuMaterial(r.material, p.textures);
 
-                    uint32_t texIds[8]{
-                        INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX,
-                        INVALID_INDEX, INVALID_INDEX, INVALID_INDEX, INVALID_INDEX
-                    };
-                    for (uint32_t i = 0; i < Component::Material::MAX_TEXTURES; ++i) {
-                        if (r.material.textures[i] != 0u) {
-                            texIds[i] = p.textures.getTextureId(r.material.textures[i]);
-                        }
-                    }
+                    const bool geoDeformable = p.geometries.isAlive(geoId) &&
+                        ((p.geometries.getGeometryInfo(geoId).flags & GEO_FLAG_DEFORMABLE) != 0u);
+                    const uint32_t meshFlags = geoDeformable ? (r.flags | MESH_FLAG_DEFORMABLE) : r.flags;
+                    const bool isStaticPartition = ((meshFlags & MESH_FLAG_IS_STATIC) != 0u) && !geoDeformable;
+                    const uint32_t ptlasPart = isStaticPartition
+                        ? static_cast<uint32_t>(r.entity % PTLAS_STATIC_PARTITIONS)
+                        : PTLAS_DYNAMIC_PARTITION;
 
-                    const Material gpuMat(
-                        texIds,
-                        r.material.albedo,
-                        r.material.ambient,
-                        r.material.emission,
-                        r.material.specularColor,
-                        glm::vec4(r.material.roughness, r.material.metallic, r.material.ior, r.material.reflectivity),
-                        glm::vec4(r.material.clearcoat, r.material.clearcoatRoughness, r.material.anisotropy, r.material.subsurface),
-                        glm::vec4(r.material.uvScale.x, r.material.uvScale.y, r.material.detailUvScale, r.material.normalStrength));
-
-                    p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, r.flags, r.visibilityMask,
-                                        r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale);
-                    p.deform.onMeshCreated(r.entity, geoId, frameIndex, p.geometries, p.meshes, p.accelStruct, deletionQueue_);
+                    p.meshes.createMesh(r.entity, pipeId, tId, localTId, geoId, gpuMat, meshFlags, r.visibilityMask,
+                                        r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale,
+                                        INVALID_INDEX, INVALID_INDEX, ptlasPart);
+                    p.deform.onMeshCreated(r.entity, geoId, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
                 },
                 [&](const EcsRequest::DestroyMesh& r) {
-                    p.deform.onMeshDestroyed(r.entity, frameIndex, p.geometries, p.meshes, p.accelStruct, deletionQueue_);
+                    p.deform.onMeshDestroyed(r.entity, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
                     p.meshes.destroyMesh(r.entity);
+                    p.clasPtlas.markPtlasDirty(true);
+                },
+                [&](const EcsRequest::RegisterSkeletonAsset& r) {
+                    p.skeletons.registerSkeletonAsset(r.entity, r.asset);
+                },
+                [&](const EcsRequest::UnregisterSkeletonAsset& r) {
+                    p.skeletons.unregisterSkeletonAsset(r.entity, frameIndex, deletionQueue_);
+                },
+                [&](EcsRequest::RegisterSkeletonGeometry& r) {
+                    const GeometryInfoId infoId = p.geometries.addSkeletonClusterDag(
+                        r.entity, std::move(r.dag), r.cullScreenRadius);
+                    p.clasPtlas.onGeometryAdded(infoId, p.geometries, /*buildTemplate=*/true);
+                },
+                [&](const EcsRequest::UnregisterSkeletonGeometry& r) {
+                    const GeometryInfoId infoId = p.geometries.removeGeometry(r.entity, frameIndex, deletionQueue_);
+                    if (infoId != INVALID_INDEX) {
+                        p.clasPtlas.onGeometryRemoved(infoId, frameIndex, deletionQueue_);
+                    }
+                },
+                [&](const EcsRequest::CreateSkeleton& r) {
+                    p.skeletons.createSkeleton(r.entity, r.asset, p.meshes, p.clasPtlas);
+                },
+                [&](const EcsRequest::DestroySkeleton& r) {
+                    p.skeletons.destroySkeleton(r.entity, frameIndex, deletionQueue_, p.clasPtlas);
+                },
+                [&](const EcsRequest::CreateSkeletonMesh& r) {
+                    if (r.mesh == 0u || r.pipe == 0u || r.parent == 0u) return;
+                    const TransformId tId = p.transforms.hasTransform(r.parent)
+                        ? p.transforms.getTransformId(r.parent)
+                        : IDENTITY_TRANSFORM_ID;
+                    const TransformId localTId = p.transforms.getLocalTransformId(r.parent);
+                    const uint32_t pipeId = p.rtPipeline.getMeshPipeId(r.pipe);
+                    const uint32_t geoId  = p.geometries.getGeometryInfoId(r.mesh);
+                    const Material gpuMat = buildGpuMaterial(r.material, p.textures);
+
+                    p.skeletons.createSkeletonMesh(
+                        r.parent, r.entity, pipeId, tId, localTId, geoId, gpuMat,
+                        r.nodeIndex, r.flags, r.visibilityMask,
+                        r.lodClampAndFlags, r.lodBias, r.cullScreenRadius, r.shadowCullScale,
+                        p.meshes, p.clasPtlas);
+                },
+                [&](const EcsRequest::DestroySkeletonMesh& r) {
+                    p.skeletons.destroySkeletonMesh(r.entity, p.meshes, p.clasPtlas);
                 },
                 [&](const EcsRequest::CreateLight& r) {
                     const TransformId tId = (r.parent != 0u && p.transforms.hasTransform(r.parent))
@@ -133,23 +184,19 @@ namespace Lynn::Core {
                 },
                 [&](EcsRequest::RegisterMeshGeometry& r) {
                     const GeometryInfoId infoId = p.geometries.addGeometry(
-                        r.entity, std::move(r.vertices), std::move(r.indices));
-                    p.accelStruct.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
+                        r.entity, r.vertices, r.indices, r.allowBlasUpdate);
+                    p.clasPtlas.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
                 },
                 [&](EcsRequest::RegisterMeshGeometryLod& r) {
-                    const auto ids = p.geometries.addGeometryLodChain(
-                        r.entity, std::move(r.lodLevels), r.screenThresholds);
-                    for (const GeometryInfoId id : ids) {
-                        p.accelStruct.onGeometryAdded(id, p.geometries, r.allowBlasUpdate);
-                    }
+                    const GeometryInfoId infoId = p.geometries.addGeometryLodChain(
+                        r.entity, std::move(r.lodLevels), r.screenThresholds, r.allowBlasUpdate);
+                    p.clasPtlas.onGeometryAdded(infoId, p.geometries, r.allowBlasUpdate);
                 },
                 [&](const EcsRequest::UnregisterMeshGeometry& r) {
-                    p.deform.onGeometryUnregistered(r.entity, frameIndex, p.geometries, p.meshes, p.accelStruct, deletionQueue_);
-                    const auto removedIds = p.geometries.removeGeometryAllLods(r.entity, frameIndex, deletionQueue_);
-                    for (const GeometryInfoId infoId : removedIds) {
-                        if (infoId != INVALID_INDEX) {
-                            p.accelStruct.onGeometryRemoved(infoId, frameIndex, deletionQueue_);
-                        }
+                    p.deform.onGeometryUnregistered(r.entity, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
+                    const GeometryInfoId infoId = p.geometries.removeGeometry(r.entity, frameIndex, deletionQueue_);
+                    if (infoId != INVALID_INDEX) {
+                        p.clasPtlas.onGeometryRemoved(infoId, frameIndex, deletionQueue_);
                     }
                 },
                 [&](EcsRequest::RegisterTexture& r) {
@@ -163,11 +210,11 @@ namespace Lynn::Core {
                 },
                 [&](const EcsRequest::RegisterMeshPipe& r) {
                     p.rtPipeline.registerMeshPipe(r.entity, r.config);
-                    p.accelStruct.markTlasDirty();
+                    p.clasPtlas.markPtlasDirty(true);
                 },
                 [&](const EcsRequest::UnregisterMeshPipe& r) {
                     if (p.rtPipeline.unregisterMeshPipe(r.entity, frameIndex, deletionQueue_)) {
-                        p.accelStruct.markTlasDirty();
+                        p.clasPtlas.markPtlasDirty(true);
                     }
                 },
                 [&](const EcsRequest::RegisterDeformPipe& r) {
@@ -179,14 +226,14 @@ namespace Lynn::Core {
                 [&](const EcsRequest::AttachDeformer& r) {
                     p.deform.attachOrUpdateDeformer(
                         r.targetEntity, r.isMeshInstance, r.desc,
-                        frameIndex, p.geometries, p.meshes, p.accelStruct, deletionQueue_);
+                        frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
                 },
                 [&](EcsRequest::UpdateDeformAuxData& r) {
                     p.deform.updateAuxData(r.targetEntity, r.byteOffset, std::move(r.bytes));
                 },
                 [&](const EcsRequest::DetachDeformer& r) {
                     p.deform.detachDeformer(
-                        r.targetEntity, frameIndex, p.geometries, p.meshes, p.accelStruct, deletionQueue_);
+                        r.targetEntity, frameIndex, p.geometries, p.meshes, p.clasPtlas, deletionQueue_);
                 },
                 [&](const EcsRequest::SetRayGenShader& r) {
                     p.rtPipeline.setRayGenShader(r.shaderPath);
@@ -207,27 +254,33 @@ namespace Lynn::Core {
             }, req);
         }
 
-        // 3. Consume lock-free transform triple buffers
+        // 3. Consume lock-free transform & skeleton pose triple buffers
         const bool transformsMoved = p.transforms.updateTransforms(
             bridge_->transformTripleBuffer,
             bridge_->meshTransformTripleBuffer);
+        const bool posesUpdated = p.skeletons.updatePoses(
+            frameIndex, bridge_->skeletonPoseTripleBuffer);
 
         // 4. Collect dirty transform & mesh updates for this frame
         p.transforms.collectDirty(frameIndex);
         p.meshes.collectDirty(frameIndex);
 
-        if (transformsMoved ||
-            p.transforms.consumeChangedFlag() ||
-            p.meshes.consumeChangedFlag() ||
-            compactionChanged ||
+        const bool staticMeshChanged = p.meshes.consumeStaticChangedFlag();
+        const bool anyMeshChanged    = p.meshes.consumeChangedFlag();
+        const bool anyTransChanged   = p.transforms.consumeChangedFlag();
+
+        if (staticMeshChanged ||
+            anyTransChanged ||
             p.rtPipeline.isPipeInfoChanged() ||
-            p.accelStruct.hasPendingBlasWork()) {
-            p.accelStruct.markTlasDirty();
+            p.clasPtlas.hasPendingStaticBuilds()) {
+            p.clasPtlas.markPtlasDirty(true);
+        } else if (transformsMoved || posesUpdated || anyMeshChanged || p.skeletons.hasActiveSkinnedMeshes()) {
+            p.clasPtlas.markPtlasDirty(false);
         }
 
-        // Camera-motion & LOD config check for GPU-driven BLAS LOD re-evaluation
+        // Camera-motion & Cluster-DAG LOD config check
         const Camera& latestCam = p.camera.getLatestCamera();
-        p.accelStruct.checkCameraLodDirty(
+        p.clasPtlas.checkCameraLodDirty(
             glm::vec3(latestCam.camPos),
             latestCam.camPos.w,
             p.rtPipeline.getConfig(),
@@ -261,17 +314,18 @@ namespace Lynn::Core {
     void RenderScene::recordUploadsOnly(uint32_t frameIndex, const Command& cmd) {
         auto& p = *packages_;
 
-        // Stage 0: All staging -> device-local transfers (Camera, Transforms, Meshes, Lights, Textures, Geometries, SBT)
+        // Stage 0: All staging -> device-local transfers (Camera, Transforms, Meshes, Lights, Textures, Geometries, Skeletons, SBT)
         p.camera.copy(frameIndex, cmd);
         p.transforms.copy(frameIndex, cmd);
         p.meshes.copy(frameIndex, cmd);
         p.lights.copy(frameIndex, cmd);
         p.textures.copy(frameIndex, cmd);
         p.geometries.copy(frameIndex, cmd);
+        p.skeletons.copy(frameIndex, cmd);
         p.rtPipeline.copy(frameIndex, cmd);
 
         // Order rest-pose geometry uploads before 1-time Rest -> OutVertex[frameIndex] copies in DeformPackage!
-        if (p.deform.hasActiveDeformers()) {
+        if (p.deform.hasActiveDeformers() || p.deform.hasPendingStaging(frameIndex)) {
             recordMemoryBarrier2(cmd.vkCommandBuffer,
                 VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -280,7 +334,7 @@ namespace Lynn::Core {
             p.deform.recordStagingUploads(frameIndex, p.geometries, cmd);
         }
 
-        // Barrier 1: Transfers/Blits/Clears -> Compute Scatter/Deform + AS Build + RT Shader
+        // Barrier 1: Transfers/Blits/Clears -> Compute Scatter/Pose/Deform + CLAS/PTLAS Build + RT Shader
         recordMemoryBarrier2(cmd.vkCommandBuffer,
             VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -293,69 +347,75 @@ namespace Lynn::Core {
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
             VK_ACCESS_2_MEMORY_READ_BIT);
 
-        // Stage 1: GPU Compute Scatter (TransformInstance -> TransformBuffer, MeshInstance -> MeshBuffer)
+        // Stage 1: GPU Compute Scatter (Transforms + Meshes) & Skeleton Hierarchy Pose Compute
         p.transforms.transfer(frameIndex, cmd);
         p.meshes.transfer(frameIndex, cmd);
+        p.skeletons.recordPoseCompute(frameIndex, cmd);
 
-        // Barrier 2: Compute Scatter -> Compute Deform + Compute TLAS Builder + RT Shaders
+        // Barrier 2: Compute Scatter/Pose -> Compute Deform/Skin + Static CLAS/Template Build + PTLAS Builder + RT Shaders
         recordMemoryBarrier2(cmd.vkCommandBuffer,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 1u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-        // Stage 2: GPU Compute Mesh Deformation + Optional Built-in Automatic Normal/Tangent Recompute
+        // Stage 2A: Static Asset CLAS, Cluster Templates & 1-Level Single-BLAS Builds (runs before deform/skin instantiate!)
+        const bool builtStaticClas = p.clasPtlas.recordStaticClasBuilds(frameIndex, cmd);
+        if (builtStaticClas) {
+            recordMemoryBarrier2(cmd.vkCommandBuffer,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_MEMORY_READ_BIT);
+        }
+
+        // Stage 2B: GPU Compute Mesh Deformation + Optional Built-in Automatic Normal/Tangent Recompute
         const Camera& latestCam = p.camera.getLatestCamera();
-        const auto& refitRequests = p.deform.recordDeformations(
+        const auto& deformRequests = p.deform.recordDeformations(
             frameIndex,
             latestCam.time,
             (latestCam.deltaTime > 0.0f) ? latestCam.deltaTime : 0.016f,
             p.textures,
-            p.accelStruct,
+            p.clasPtlas,
             cmd);
 
-        if (!refitRequests.empty()) {
-            // Synchronize deformed OutVertex[frameIndex] -> BLAS Build/Refit + RT Shaders + Next-Frame PrevVertices Read
+        if (!deformRequests.empty()) {
             recordMemoryBarrier2(cmd.vkCommandBuffer,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-                VK_ACCESS_2_SHADER_READ_BIT |
-                VK_ACCESS_2_MEMORY_READ_BIT);
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
         }
+
+        // Stage 3A: Dynamic 5-Slot Ring Arena (Deform Gather + Pre-Skinning Skeleton Cluster-DAG Cut & Indirect Skinning!)
+        p.clasPtlas.beginDynamicRingFrame(frameIndex, cmd);
+        if (!deformRequests.empty()) {
+            p.clasPtlas.recordDeformClusterGather(frameIndex, deformRequests, p.geometries, cmd);
+        }
+        const bool hasSkelWork = p.skeletons.recordLodCutAndSkin(
+            frameIndex,
+            p.meshes.getMeshHighWater(),
+            glm::vec3(latestCam.camPos),
+            latestCam.camPos.w,
+            p.rtPipeline.getConfig(),
+            p.clasPtlas,
+            cmd);
 
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 2u, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-        // Stage 3A: Batched static & initial BLAS Builds + Compaction Size Queries
-        const bool builtStaticBlas = p.accelStruct.recordBlasBuildsAndCompactions(frameIndex, cmd, deletionQueue_);
+        // Stage 3B: Batched Indirect INSTANTIATE_TRIANGLE_CLUSTER_NV + BUILD_CLUSTERS_BOTTOM_LEVEL_NV
+        // for ALL deformed + skinned clusters in 1 GPU batch!
+        p.clasPtlas.recordDynamicClasAndBlasBuilds(frameIndex, hasSkelWork, cmd);
 
-        // Stage 3B: Dynamic Deformable BLAS Refits (MODE_UPDATE_KHR) & Periodic Full Rebuilds (MODE_BUILD_KHR)
-        if (!refitRequests.empty()) {
-            p.accelStruct.recordDynamicBlasRefits(frameIndex, refitRequests, builtStaticBlas, cmd, deletionQueue_);
-            p.accelStruct.markTlasDirty();
-        }
-
-        // Barrier 3: BLAS Build/Refit -> Compute TLAS Builder + TLAS Build + RT Shaders
-        recordMemoryBarrier2(cmd.vkCommandBuffer,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
-            VK_ACCESS_2_SHADER_READ_BIT |
-            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-            VK_ACCESS_2_MEMORY_READ_BIT);
-
-        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 3u,
-            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
-
-        // Stage 4 & 5: Compute TLAS Instance & LOD Builder -> Double-buffered TLAS Build
-        p.accelStruct.recordTlasBuild(
+        // Stage 3C: Static Multi-Level Cluster-DAG Cut + Cluster-BLAS Build (0.00ms when camera & static scene unchanged)
+        p.clasPtlas.recordStaticMultiLevelCutAndBlas(
             frameIndex,
             p.meshes.getMeshHighWater(),
             glm::vec3(latestCam.camPos),
@@ -363,11 +423,36 @@ namespace Lynn::Core {
             p.rtPipeline.getConfig(),
             cmd);
 
-        // Barrier 4: TLAS Build -> Ray Tracing Shaders
+        // Barrier 3: Dynamic & Static Cluster-BLAS Builds + Address Scatter + lastSkinnedFrame -> PTLAS + Next-Frame Cut + RT
+        recordMemoryBarrier2(cmd.vkCommandBuffer,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+            VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+            VK_ACCESS_2_SHADER_READ_BIT |
+            VK_ACCESS_2_SHADER_WRITE_BIT |
+            VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+            VK_ACCESS_2_MEMORY_READ_BIT);
+
+        profiler_.mark(frameIndex, cmd.vkCommandBuffer, 3u,
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+
+        // Stage 4: 66-Partition PTLAS Instance Builder -> vkCmdBuildPartitionedAccelerationStructuresNV
+        p.clasPtlas.recordPtlasBuild(
+            frameIndex,
+            p.meshes.getMeshHighWater(),
+            glm::vec3(latestCam.camPos),
+            latestCam.camPos.w,
+            p.rtPipeline.getConfig(),
+            cmd);
+
+        // Barrier 4: PTLAS Build -> Ray Tracing Shaders AND next frame's incremental PTLAS src read!
         recordMemoryBarrier2(cmd.vkCommandBuffer,
             VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
             VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR,
+            VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
+            VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
             VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
 
         profiler_.mark(frameIndex, cmd.vkCommandBuffer, 4u, VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
@@ -402,8 +487,8 @@ namespace Lynn::Core {
 
     std::string RenderScene::getProfilerSummary() const {
         std::string s = profiler_.formatSummary();
-        if (packages_ && packages_->geometries.hasAnyLodChains()) {
-            const std::string lodStr = packages_->accelStruct.formatLodSummary();
+        if (packages_) {
+            const std::string lodStr = packages_->clasPtlas.formatLodSummary();
             if (!lodStr.empty()) {
                 s += " | " + lodStr;
             }

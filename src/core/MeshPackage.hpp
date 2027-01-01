@@ -43,18 +43,23 @@ namespace Lynn::Core {
             createTransferPipe();
         }
 
-        void createMesh(MeshEntity entity, uint32_t pipeId, uint32_t transformId,
+        MeshId createMesh(MeshEntity entity, uint32_t pipeId, uint32_t transformId,
                         uint32_t localTransformId, uint32_t geoInfoId,
                         const Material& material, uint32_t flags, uint8_t visibilityMask,
-                        uint32_t lodClampAndFlags = 0x00000300u,
+                        uint32_t lodClampAndFlags = 0x00000700u,
                         float lodBias = 0.0f,
                         float cullScreenRadius = -1.0f,
-                        float shadowCullScale = 0.35f) {
+                        float shadowCullScale = 0.35f,
+                        uint32_t skeletonSlot = INVALID_INDEX,
+                        uint32_t boneNodeIndex = INVALID_INDEX,
+                        uint32_t ptlasPartition = PTLAS_DYNAMIC_PARTITION) {
             Mesh gpuMesh(material, transformId, localTransformId, pipeId, geoInfoId, flags, visibilityMask,
-                         lodClampAndFlags, lodBias, cullScreenRadius, shadowCullScale);
+                         lodClampAndFlags, lodBias, cullScreenRadius, shadowCullScale,
+                         skeletonSlot, boneNodeIndex, ptlasPartition);
+            MeshId id = 0u;
             const auto it = entityToMeshId_.find(entity);
             if (it == entityToMeshId_.end()) {
-                const MeshId id = meshBuffer_.allocate();
+                id = meshBuffer_.allocate();
                 entityToMeshId_[entity] = id;
                 if (id >= meshes_.size()) {
                     meshes_.resize(static_cast<size_t>(id) + 1);
@@ -64,18 +69,25 @@ namespace Lynn::Core {
                 alive_[id] = true;
                 dirty_.mark(id);
             } else {
-                const MeshId id = it->second;
+                id = it->second;
                 meshes_[id] = gpuMesh;
                 alive_[id] = true;
                 dirty_.mark(id);
             }
             anyChanged_ = true;
+            if ((flags & MESH_FLAG_IS_STATIC) != 0u) {
+                staticChanged_ = true;
+            }
+            return id;
         }
 
         void destroyMesh(MeshEntity entity) {
             const auto it = entityToMeshId_.find(entity);
             if (it == entityToMeshId_.end()) return;
             const MeshId id = it->second;
+            if ((meshes_[id].flags & MESH_FLAG_IS_STATIC) != 0u) {
+                staticChanged_ = true;
+            }
             entityToMeshId_.erase(it);
             meshBuffer_.free(id);
             meshes_[id] = Mesh{}; // valid == 0
@@ -88,17 +100,28 @@ namespace Lynn::Core {
             return entityToMeshId_.find(entity) != entityToMeshId_.end();
         }
 
+        MeshId getMeshId(MeshEntity entity) const {
+            const auto it = entityToMeshId_.find(entity);
+            return (it != entityToMeshId_.end()) ? it->second : INVALID_INDEX;
+        }
+
         uint32_t getMeshGeometryInfoId(MeshEntity entity) const {
             const auto it = entityToMeshId_.find(entity);
             return (it != entityToMeshId_.end()) ? meshes_[it->second].geometryInfoId : INVALID_INDEX;
         }
 
-        void setMeshGeometryInfoId(MeshEntity entity, uint32_t newGeoInfoId) {
+        void setMeshFlagsBit(MeshEntity entity, uint32_t flagBit, bool enable) {
             const auto it = entityToMeshId_.find(entity);
             if (it == entityToMeshId_.end()) return;
             const MeshId id = it->second;
-            if (meshes_[id].geometryInfoId == newGeoInfoId) return;
-            meshes_[id].geometryInfoId = newGeoInfoId;
+            const uint32_t prev = meshes_[id].flags;
+            const uint32_t next = enable ? (prev | flagBit) : (prev & ~flagBit);
+            if (next == prev) return;
+            meshes_[id].flags = next;
+            if (enable && (flagBit & MESH_FLAG_DEFORMABLE) != 0u) {
+                meshes_[id].ptlasPartition = PTLAS_DYNAMIC_PARTITION;
+                staticChanged_ = true;
+            }
             dirty_.mark(id);
             anyChanged_ = true;
         }
@@ -106,6 +129,12 @@ namespace Lynn::Core {
         bool consumeChangedFlag() {
             const bool c = anyChanged_;
             anyChanged_ = false;
+            return c;
+        }
+
+        bool consumeStaticChangedFlag() {
+            const bool c = staticChanged_;
+            staticChanged_ = false;
             return c;
         }
 
@@ -159,6 +188,7 @@ namespace Lynn::Core {
         DirtyTracker<MeshId> dirty_{MAX_FRAMES_IN_FLIGHT};
         uint32_t instanceBufferSize_{0u};
         bool anyChanged_{false};
+        bool staticChanged_{false};
     };
 
 } // namespace Lynn::Core

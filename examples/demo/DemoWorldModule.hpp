@@ -91,7 +91,7 @@ namespace LynnDemo {
                 .enableDistanceCulling = true,
                 .lodBias               = 0.0f,
                 .lodHysteresis         = 0.12f,
-                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.lodDebugMode, 2u))
+                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.lodDebugMode, 4u))
             };
             world.set<DemoSkyToggle>({.hdrSkyEntity = hdrSkyTex, .usingTexture = opts.useSkyTexture, .rtCfg = demoRtCfg});
             if (opts.useSkyTexture && hdrSkyTex.is_valid()) {

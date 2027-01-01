@@ -1,0 +1,158 @@
+#version 460
+#include "clas_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, scalar) readonly buffer TransformBuf { Transform transforms[]; };
+layout(set = 0, binding = 1, scalar) readonly buffer MeshBuf      { Mesh meshes[]; };
+layout(set = 0, binding = 2, scalar) readonly buffer GeoBuf       { GeometryInfo infos[]; };
+layout(set = 0, binding = 3, scalar) readonly buffer ClusterBuf   { ClusterDagNode nodes[]; };
+layout(set = 0, binding = 4, scalar) readonly buffer ClasAddrBuf  { uint64_t clasAddrs[]; };
+
+layout(set = 0, binding = 5, scalar) buffer StaticCutCounters {
+    uint blasBuildCount;
+    uint totalClusterRefs;
+    uint overflowFlag;
+    uint _pad0;
+} counters;
+
+layout(set = 0, binding = 6, scalar) writeonly buffer ClusterRefPool {
+    uint64_t clusterRefs[];
+};
+
+layout(set = 0, binding = 7, scalar) writeonly buffer BlasBuildInfos {
+    VkClasBuildBlasInfo blasInfos[];
+};
+
+// Maps each built Cluster-BLAS output index -> owning meshId so PTLAS builder knows which mesh gets which BLAS!
+layout(set = 0, binding = 8, scalar) writeonly buffer BlasDstMeshIds {
+    uint blasMeshIds[];
+};
+
+// Per-mesh lookup: meshId -> index into staticCutBlasAddrs[] (INVALID_INDEX if using staticSingleBlas or dynamic/culled)
+layout(set = 0, binding = 9, scalar) writeonly buffer MeshStaticCutSlot {
+    uint meshBlasSlot[];
+};
+
+layout(set = 0, binding = 10, scalar) readonly buffer SkeletonMats {
+    mat4 mats[];
+} uSkeletons;
+
+layout(push_constant) uniform PushConstants {
+    vec4     camPosAndFovTan;    // xyz=camPos, w=2*tan(fovY*0.5)
+    uint64_t clusterRefPoolAddr; // BDA of ClusterRefPool
+    uint     meshHighWater;
+    uint     maxBlasBuilds;
+    uint     maxClusterRefs;
+    float    screenHeight;
+    float    baseErrorPx;
+    float    globalLodScale;
+    uint     flags;              // bit0=enableLod, bit1=enableCulling
+    uint     _pad0;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.meshHighWater) return;
+
+    meshBlasSlot[idx] = INVALID_INDEX;
+
+    Mesh m = meshes[idx];
+    if (m.valid == 0u) return;
+
+    // Skip deformable meshes & skinned skeleton meshes (handled by DeformPackage / SkeletonPackage dynamic ring!)
+    if ((m.flags & MESH_FLAG_DEFORMABLE) != 0u) return;
+    bool isSkel = (m.flags & MESH_FLAG_IS_SKELETON) != 0u;
+    if (isSkel && m.boneNodeIndex == INVALID_INDEX) return;
+
+    GeometryInfo geo = infos[m.geometryInfoId];
+    if (geo.clusterCount == 0u || (geo.flags & GEO_FLAG_HAS_TEMPLATE) != 0u) return;
+
+    // Single-level static meshes (maxDagLevel == 0) reuse their permanent pre-built staticSingleBlas!
+    if (geo.maxDagLevel == 0u) return;
+
+    mat4 model = transforms[m.transformId].model * transforms[m.localTransformId].model;
+    if (isSkel && m.skeletonSlot != INVALID_INDEX && m.boneNodeIndex < MAX_BONES_PER_SKELETON) {
+        model = model * uSkeletons.mats[m.skeletonSlot * MATS_PER_SKELETON + MAX_BONES_PER_SKELETON + m.boneNodeIndex];
+    }
+
+    float maxScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+    uint minLod   = m.lodClampAndFlags & 0xFu;
+    uint maxLod   = (m.lodClampAndFlags >> 8u) & 0xFu;
+    uint lodFlags = (m.lodClampAndFlags >> 16u) & 0xFFu;
+
+    bool lodEnabled  = ((pc.flags & 1u) != 0u) && ((lodFlags & MESH_LOD_FLAG_DISABLE_LOD) == 0u);
+    bool cullEnabled = ((pc.flags & 2u) != 0u);
+
+    float cullT = (m.cullScreenRadius >= 0.0) ? m.cullScreenRadius : geo.cullScreenRadius;
+    float effScreenFrac = 1.0;
+    uint cullTier = lynnEvaluateCullTier(
+        geo.boundingSphere, model, maxScale, pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+        pc.globalLodScale, m.lodBias, cullT, m.shadowCullScale, m.flags, lodFlags, cullEnabled, effScreenFrac);
+    if (cullTier == 2u) return; // Culled: zero Cluster-BLAS build!
+
+    float errorThreshPx = max(pc.baseErrorPx / max(pc.globalLodScale * exp2(m.lodBias), 0.05), 0.15);
+
+    // Pass 1: count active clusters in the watertight cut
+    uint activeCount = 0u;
+    for (uint c = 0u; c < geo.clusterCount; ++c) {
+        uint cid = geo.clusterOffset + c;
+        if (clasAddrs[cid] == uint64_t(0)) continue;
+        ClusterDagNode node = nodes[cid];
+        if (lynnIsClusterInCut(node, geo.maxDagLevel, model, maxScale,
+                               pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+                               pc.screenHeight, errorThreshPx, minLod, maxLod, lodEnabled)) {
+            ++activeCount;
+        }
+    }
+
+    // Safety fallback: if error cut yielded 0 (e.g. partial build), use level-0 leaves with valid CLAS
+    bool fallbackLeaves = false;
+    if (activeCount == 0u) {
+        fallbackLeaves = true;
+        for (uint c = 0u; c < geo.leafClusterCount; ++c) {
+            if (clasAddrs[geo.clusterOffset + c] != uint64_t(0)) ++activeCount;
+        }
+        if (activeCount == 0u) return;
+    }
+
+    uint blasSlot = atomicAdd(counters.blasBuildCount, 1u);
+    uint refBase  = atomicAdd(counters.totalClusterRefs, activeCount);
+    if (blasSlot >= pc.maxBlasBuilds || refBase + activeCount > pc.maxClusterRefs) {
+        atomicOr(counters.overflowFlag, 1u);
+        return;
+    }
+
+    // Pass 2: emit active Triangle-CLAS addresses into ClusterRefPool
+    uint written = 0u;
+    if (fallbackLeaves) {
+        for (uint c = 0u; c < geo.leafClusterCount && written < activeCount; ++c) {
+            uint64_t addr = clasAddrs[geo.clusterOffset + c];
+            if (addr != uint64_t(0)) {
+                clusterRefs[refBase + written] = addr;
+                ++written;
+            }
+        }
+    } else {
+        for (uint c = 0u; c < geo.clusterCount && written < activeCount; ++c) {
+            uint cid = geo.clusterOffset + c;
+            uint64_t addr = clasAddrs[cid];
+            if (addr == uint64_t(0)) continue;
+            ClusterDagNode node = nodes[cid];
+            if (lynnIsClusterInCut(node, geo.maxDagLevel, model, maxScale,
+                                   pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+                                   pc.screenHeight, errorThreshPx, minLod, maxLod, lodEnabled)) {
+                clusterRefs[refBase + written] = addr;
+                ++written;
+            }
+        }
+    }
+
+    VkClasBuildBlasInfo bInfo;
+    bInfo.clusterReferencesCount  = written;
+    bInfo.clusterReferencesStride = 8u;
+    bInfo.clusterReferences       = pc.clusterRefPoolAddr + uint64_t(refBase) * uint64_t(8);
+    blasInfos[blasSlot]   = bInfo;
+    blasMeshIds[blasSlot] = idx;
+    meshBlasSlot[idx]     = blasSlot;
+}

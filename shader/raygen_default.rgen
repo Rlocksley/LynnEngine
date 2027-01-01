@@ -1,4 +1,5 @@
 #version 460
+#extension GL_NV_shader_invocation_reorder : require
 #include "lynn_rt_common.glsl"
 
 layout(location = 0) rayPayloadEXT RayPayload payload;
@@ -58,7 +59,9 @@ void main() {
             payload.bounceDepth   = bounce;
 
             uint rayMask = (bounce == 0u) ? LYNN_VIS_PRIMARY : LYNN_VIS_REFLECTION;
-            traceRayEXT(
+            hitObjectNV hObj;
+            hitObjectTraceRayNV(
+                hObj,
                 uTlas,
                 gl_RayFlagsNoneEXT,
                 rayMask,
@@ -70,6 +73,11 @@ void main() {
                 rayDir,
                 uCamera.camRight.w, // farClip
                 0);
+            uint coherenceHint = hitObjectIsHitNV(hObj)
+                ? (hitObjectGetShaderBindingTableRecordIndexNV(hObj) & 0x3Fu)
+                : 0x3Fu;
+            reorderThreadNV(hObj, coherenceHint, 6u);
+            hitObjectExecuteShaderNV(hObj, 0);
 
             rng = payload.rngState;
             rayConePacked = payload.rayConePacked;

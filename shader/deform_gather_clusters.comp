@@ -1,0 +1,72 @@
+#version 460
+#include "clas_common.glsl"
+
+// One workgroup (64 threads) per cluster of a deformed mesh:
+// Gathers deformed source vertices via ClusterDagNode::sourceVertMapAddress into the active ring's
+// coalesced dynamic vertex arena, writes DynamicClusterHeader, and writes VkClasInstantiateInfo!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct DeformClusterTask {
+    uint64_t deformedSourceVertAddr;
+    uint     dagClusterId;
+    uint     dynVertBase;
+    uint     dynClusterSlot;
+    uint     instantiateIdx;
+}; // 24 B
+
+layout(buffer_reference, scalar) readonly  buffer TaskBufRef     { DeformClusterTask    tasks[];   };
+layout(buffer_reference, scalar) readonly  buffer SrcVertexRef   { Vertex               vertices[];};
+layout(buffer_reference, scalar) writeonly buffer DstVertexRef   { Vertex               vertices[];};
+layout(buffer_reference, scalar) readonly  buffer VertMapRef     { uint                 indices[]; };
+layout(buffer_reference, scalar) writeonly buffer DynHeaderRef   { DynamicClusterHeader headers[]; };
+
+layout(set = 0, binding = 0, scalar) readonly  buffer ClusterBuf   { ClusterDagNode        nodes[];        };
+layout(set = 0, binding = 1, scalar) readonly  buffer ClasAddrBuf  { uint64_t              templateAddrs[];};
+layout(set = 0, binding = 2, scalar) writeonly buffer InstInfoBuf  { VkClasInstantiateInfo instInfos[];    };
+
+layout(push_constant) uniform PushConstants {
+    uint64_t taskBufAddr;
+    uint64_t ringDynVertBaseAddr;
+    uint64_t ringDynHeaderBaseAddr;
+    uint     taskCount;
+    uint     ringIndex;
+} pc;
+
+void main() {
+    uint taskIdx = gl_WorkGroupID.x;
+    if (taskIdx >= pc.taskCount) return;
+
+    DeformClusterTask task = TaskBufRef(pc.taskBufAddr).tasks[taskIdx];
+    ClusterDagNode node = nodes[task.dagClusterId];
+    uint localV = gl_LocalInvocationID.x;
+
+    uint64_t outClusterVertAddr = pc.ringDynVertBaseAddr + uint64_t(task.dynVertBase) * uint64_t(64);
+
+    if (localV < node.vertexCount) {
+        SrcVertexRef srcBuf = SrcVertexRef(task.deformedSourceVertAddr);
+        DstVertexRef dstBuf = DstVertexRef(outClusterVertAddr);
+        uint srcIdx = localV;
+        if (node.sourceVertMapAddress != uint64_t(0)) {
+            srcIdx = VertMapRef(node.sourceVertMapAddress).indices[localV];
+        }
+        dstBuf.vertices[localV] = srcBuf.vertices[srcIdx];
+    }
+
+    if (localV == 0u) {
+        DynHeaderRef hdrBuf = DynHeaderRef(pc.ringDynHeaderBaseAddr);
+        DynamicClusterHeader h;
+        h.vertexAddress = outClusterVertAddr;
+        h.indexAddress  = node.indexAddress;
+        h.lodLevel      = node.lodLevel;
+        h.packedMeta    = (task.dagClusterId << 4u); // updateStride = 0 (deform)
+        hdrBuf.headers[task.dynClusterSlot] = h;
+
+        VkClasInstantiateInfo info;
+        info.clusterIdOffset        = 0x80000000u | ((pc.ringIndex & 7u) << 28u) | (task.dynClusterSlot & 0x0FFFFFFFu);
+        info.geometryIndexOffset    = 0u;
+        info.clusterTemplateAddress = templateAddrs[task.dagClusterId];
+        info.vertexBufferAddress    = outClusterVertAddr;
+        info.vertexBufferStride     = uint64_t(64);
+        instInfos[task.instantiateIdx] = info;
+    }
+}

@@ -31,28 +31,26 @@ vec3 traceRefractedUnderwater(vec3 hitPos, vec3 geomN, vec3 refrDir, vec3 absorp
     while (rayQueryProceedEXT(rq)) {}
 
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
-        float depthT = rayQueryGetIntersectionTEXT(rq, true);
+        float depthT  = rayQueryGetIntersectionTEXT(rq, true);
         uint  uMeshId = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
-        uint  uGeoId  = lynnResolveActiveGeometryId(uMeshId);
+        uint  uRawCid = uint(rayQueryGetIntersectionClusterIdNV(rq, true));
+        uint  prim    = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 
-        VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[uGeoId].vertexAddress);
-        IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[uGeoId].indexAddress);
-        uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
-        uint i0 = iBuf.indices[prim * 3u + 0u];
-        uint i1 = iBuf.indices[prim * 3u + 1u];
-        uint i2 = iBuf.indices[prim * 3u + 2u];
+        Vertex v0, v1, v2;
+        uint _lod, _scid, _ustride;
+        lynnFetchClusterTriangle(uRawCid, prim, v0, v1, v2, _lod, _scid, _ustride);
 
         vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y);
         Material uMat = uMeshes.meshes[uMeshId].material;
 
-        vec2 uv = (vBuf.vertices[i0].texCoord * bary.x +
-                   vBuf.vertices[i1].texCoord * bary.y +
-                   vBuf.vertices[i2].texCoord * bary.z) * uMat.uvDetailParams.xy;
+        vec2 uv = (v0.texCoord * bary.x +
+                   v1.texCoord * bary.y +
+                   v2.texCoord * bary.z) * uMat.uvDetailParams.xy;
         vec3 localN = lynnSafeNormalize(
-            vBuf.vertices[i0].normal * bary.x +
-            vBuf.vertices[i1].normal * bary.y +
-            vBuf.vertices[i2].normal * bary.z, vec3(0.0, 1.0, 0.0));
+            v0.normal * bary.x +
+            v1.normal * bary.y +
+            v2.normal * bary.z, vec3(0.0, 1.0, 0.0));
         mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
         vec3 uPos = origin + refrDir * depthT;
         vec3 uN   = lynnSafeNormalize(mat3(o2w) * localN, vec3(0.0, 1.0, 0.0));

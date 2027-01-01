@@ -1,0 +1,236 @@
+#version 460
+#include "clas_common.glsl"
+
+// Pre-skinning Cluster-DAG cut & distance-adaptive staggered update scheduler for ALL skinned SkeletonMeshes!
+// Evaluates omnidirectional screen-space diameter, 3-tier cull, staggered update stride (1 / 2 / 4 frames),
+// and walks the watertight Cluster-DAG *before* skinning so only visible, active clusters are ever skinned!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SkinClusterTask {
+    uint dagClusterId;
+    uint skeletonSlot;
+    uint dynVertBase;
+    uint dynClusterSlot;
+    uint instantiateIdx;
+    uint updateStride;
+    uint _pad0;
+    uint _pad1;
+}; // 32 B
+
+struct BlasScatterEntry {
+    uint dstIndex;
+    uint kind; // 0 = meshDynamicBlasAddrs, 1 = geoDynamicBlasAddrs
+}; // 8 B
+
+layout(set = 0, binding = 0, scalar) readonly buffer TransformBuf       { Transform      transforms[];          };
+layout(set = 0, binding = 1, scalar) readonly buffer MeshBuf            { Mesh           meshes[];              };
+layout(set = 0, binding = 2, scalar) readonly buffer GeoBuf             { GeometryInfo   infos[];               };
+layout(set = 0, binding = 3, scalar) readonly buffer ClusterBuf         { ClusterDagNode nodes[];               };
+layout(set = 0, binding = 4, scalar) readonly buffer ClasAddrBuf        { uint64_t       templateAddrs[];       };
+layout(set = 0, binding = 5, scalar) readonly buffer MeshDynamicBlasBuf { uint64_t       meshDynamicBlasAddrs[];};
+
+// Persistent per-mesh last-skinned frameCounter (guarantees 5-slot ring never expires on stride transitions!)
+layout(set = 0, binding = 6, scalar) buffer LastSkinnedFrameBuf {
+    uint lastSkinnedFrame[];
+};
+
+// Shared dynamic ring atomic counters (seeded by DeformPackage if any deformers ran this frame!)
+// [0]=instCount, [1]=blasCount, [2]=vertCursor, [3]=clusterCursor
+layout(set = 0, binding = 7, scalar) buffer DynCountersBuf {
+    uint dynCounters[8];
+};
+
+// VkDispatchIndirectCommand for skeleton_skin_clusters.comp (initialized to {0, 1, 1})
+layout(set = 0, binding = 8, scalar) buffer SkinDispatchIndirectBuf {
+    uint groupCountX;
+    uint groupCountY;
+    uint groupCountZ;
+    uint _pad0;
+} skinIndirect;
+
+layout(set = 0, binding = 9,  scalar) writeonly buffer SkinTasksBuf     { SkinClusterTask     skinTasks[];    };
+layout(set = 0, binding = 10, scalar) writeonly buffer DynBlasInfosBuf  { VkClasBuildBlasInfo dynBlasInfos[]; };
+layout(set = 0, binding = 11, scalar) writeonly buffer DynBlasScatterBuf{ BlasScatterEntry    dynScatter[];   };
+
+layout(push_constant) uniform PushConstants {
+    vec4     camPosAndFovTan;    // xyz=camPos, w=2*tan(fovY*0.5)
+    uint64_t dynClasOutBaseAddr; // BDA of dynClasOutAddrs_[frameIndex]
+    uint     meshHighWater;
+    uint     frameCounter;
+    uint     maxDynClusters;
+    uint     maxDynVerts;
+    uint     maxDynBlas;
+    float    screenHeight;
+    float    baseErrorPx;
+    float    globalLodScale;
+    uint     flags;              // bit0=enableLod, bit1=enableCulling, bit2=enableStaggeredUpdates
+    uint     _pad0;
+} pc;
+
+bool tryAtomicAlloc(uint counterIdx, uint amount, uint limit, out uint baseOut) {
+    uint cur = dynCounters[counterIdx];
+    while (true) {
+        if (cur + amount > limit) {
+            baseOut = 0u;
+            return false;
+        }
+        uint prev = atomicCompSwap(dynCounters[counterIdx], cur, cur + amount);
+        if (prev == cur) {
+            baseOut = cur;
+            return true;
+        }
+        cur = prev;
+    }
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.meshHighWater) return;
+
+    Mesh m = meshes[idx];
+    if (m.valid == 0u) return;
+
+    // Only process skinned SkeletonMeshes (boneNodeIndex == INVALID_INDEX).
+    // Rigid bone attachments (boneNodeIndex != INVALID_INDEX) use static CLAS + GPU matrix mul with ZERO skinning!
+    if ((m.flags & MESH_FLAG_IS_SKELETON) == 0u) return;
+    if (m.boneNodeIndex != INVALID_INDEX) return;
+    if (m.skeletonSlot == INVALID_INDEX) return;
+
+    GeometryInfo geo = infos[m.geometryInfoId];
+    if (geo.clusterCount == 0u || (geo.flags & GEO_FLAG_HAS_TEMPLATE) == 0u) return;
+
+    mat4 model = transforms[m.transformId].model * transforms[m.localTransformId].model;
+    float maxScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+    uint minLod   = m.lodClampAndFlags & 0xFu;
+    uint maxLod   = (m.lodClampAndFlags >> 8u) & 0xFu;
+    uint lodFlags = (m.lodClampAndFlags >> 16u) & 0xFFu;
+
+    bool lodEnabled     = ((pc.flags & 1u) != 0u) && ((lodFlags & MESH_LOD_FLAG_DISABLE_LOD) == 0u);
+    bool cullEnabled    = ((pc.flags & 2u) != 0u);
+    bool staggerEnabled = ((pc.flags & 4u) != 0u);
+
+    float cullT = (m.cullScreenRadius >= 0.0) ? m.cullScreenRadius : geo.cullScreenRadius;
+    float effScreenFrac = 1.0;
+    uint cullTier = lynnEvaluateCullTier(
+        geo.boundingSphere, model, maxScale, pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+        pc.globalLodScale, m.lodBias, cullT, m.shadowCullScale, m.flags, lodFlags, cullEnabled, effScreenFrac);
+    if (cullTier == 2u) return; // Culled: zero skinning & zero CLAS build!
+
+    // Distance-adaptive staggered update stride (1 / 2 / 4 frames) backed by 5-slot dynamic ring arena.
+    uint updateStride = 1u;
+    if (staggerEnabled) {
+        if (effScreenFrac < 0.055) {
+            updateStride = 4u;
+        } else if (effScreenFrac < 0.16) {
+            updateStride = 2u;
+        }
+    }
+
+    uint64_t existingBlas = meshDynamicBlasAddrs[idx];
+    uint lastF = lastSkinnedFrame[idx];
+    uint age   = (lastF == INVALID_INDEX) ? 999u : (pc.frameCounter - lastF);
+
+    bool phaseHit = (((pc.frameCounter + m.skeletonSlot) % updateStride) == 0u);
+    // Hard cap age >= 4u guarantees the 5-slot ring (maxAge=3 on in-flight prevFrame) NEVER expires!
+    // Also stagger initial spawn across updateStride frames when staggered updates are enabled so huge
+    // crowds (300-1000 skeletons) never create a 4x frame-0 spike!
+    bool needInitial  = (existingBlas == uint64_t(0)) && (!staggerEnabled || phaseHit);
+    bool needRefresh  = (existingBlas != uint64_t(0)) && (!staggerEnabled || (age >= 4u) || phaseHit);
+    if (!needInitial && !needRefresh) return;
+
+    float errorThreshPx = max(pc.baseErrorPx / max(pc.globalLodScale * exp2(m.lodBias), 0.05), 0.15);
+
+    // Pass 1: evaluate watertight Cluster-DAG cut BEFORE skinning!
+    uint activeCount = 0u;
+    uint vertsNeeded = 0u;
+    for (uint c = 0u; c < geo.clusterCount; ++c) {
+        uint cid = geo.clusterOffset + c;
+        if (templateAddrs[cid] == uint64_t(0)) continue;
+        ClusterDagNode node = nodes[cid];
+        if (lynnIsClusterInCut(node, geo.maxDagLevel, model, maxScale,
+                               pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+                               pc.screenHeight, errorThreshPx, minLod, maxLod, lodEnabled)) {
+            ++activeCount;
+            vertsNeeded += node.vertexCount;
+        }
+    }
+
+    bool fallbackLeaves = false;
+    if (activeCount == 0u) {
+        fallbackLeaves = true;
+        for (uint c = 0u; c < geo.leafClusterCount; ++c) {
+            uint cid = geo.clusterOffset + c;
+            if (templateAddrs[cid] != uint64_t(0)) {
+                ++activeCount;
+                vertsNeeded += nodes[cid].vertexCount;
+            }
+        }
+        if (activeCount == 0u) return;
+    }
+
+    // Lock-free bounded atomic reservations: guarantees dynCounters NEVER exceed ring capacities
+    // and ZERO empty 0-cluster BLASes or buffer gaps are ever emitted!
+    uint vertBase = 0u;
+    if (!tryAtomicAlloc(2u, vertsNeeded, pc.maxDynVerts, vertBase)) return;
+
+    uint instBase = 0u;
+    if (!tryAtomicAlloc(0u, activeCount, pc.maxDynClusters, instBase)) return;
+
+    uint blasSlot = 0u;
+    if (!tryAtomicAlloc(1u, 1u, pc.maxDynBlas, blasSlot)) return;
+
+    uint taskBase = atomicAdd(skinIndirect.groupCountX, activeCount);
+
+    // Pass 2: emit ONLY the active clusters into SkinClusterTask[]!
+    uint written = 0u;
+    uint vCursor = vertBase;
+    if (fallbackLeaves) {
+        for (uint c = 0u; c < geo.leafClusterCount && written < activeCount; ++c) {
+            uint cid = geo.clusterOffset + c;
+            if (templateAddrs[cid] == uint64_t(0)) continue;
+            ClusterDagNode node = nodes[cid];
+            SkinClusterTask t;
+            t.dagClusterId   = cid;
+            t.skeletonSlot   = m.skeletonSlot;
+            t.dynVertBase    = vCursor;
+            t.dynClusterSlot = instBase + written;
+            t.instantiateIdx = instBase + written;
+            t.updateStride   = updateStride;
+            t._pad0          = 0u;
+            t._pad1          = 0u;
+            skinTasks[taskBase + written] = t;
+            vCursor += node.vertexCount;
+            ++written;
+        }
+    } else {
+        for (uint c = 0u; c < geo.clusterCount && written < activeCount; ++c) {
+            uint cid = geo.clusterOffset + c;
+            if (templateAddrs[cid] == uint64_t(0)) continue;
+            ClusterDagNode node = nodes[cid];
+            if (lynnIsClusterInCut(node, geo.maxDagLevel, model, maxScale,
+                                   pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+                                   pc.screenHeight, errorThreshPx, minLod, maxLod, lodEnabled)) {
+                SkinClusterTask t;
+                t.dagClusterId   = cid;
+                t.skeletonSlot   = m.skeletonSlot;
+                t.dynVertBase    = vCursor;
+                t.dynClusterSlot = instBase + written;
+                t.instantiateIdx = instBase + written;
+                t.updateStride   = updateStride;
+                t._pad0          = 0u;
+                t._pad1          = 0u;
+                skinTasks[taskBase + written] = t;
+                vCursor += node.vertexCount;
+                ++written;
+            }
+        }
+    }
+
+    VkClasBuildBlasInfo bInfo;
+    bInfo.clusterReferencesCount  = written;
+    bInfo.clusterReferencesStride = 8u;
+    bInfo.clusterReferences       = pc.dynClasOutBaseAddr + uint64_t(instBase) * uint64_t(8);
+    dynBlasInfos[blasSlot] = bInfo;
+    dynScatter[blasSlot]   = BlasScatterEntry(idx, 0u);
+    lastSkinnedFrame[idx]  = pc.frameCounter;
+}

@@ -296,7 +296,7 @@ namespace {
                 .enableDistanceCulling = opts.enableCull,
                 .lodBias               = opts.lodBias,
                 .lodHysteresis         = 0.12f,
-                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 2u))
+                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 4u))
             };
             st.flyMode = opts.flyMode;
             world.set<ShowcaseState>(st);
@@ -337,9 +337,11 @@ namespace {
 
                     bool cfgDirty = false;
                     if (input.wasKeyPressedThisFrame(KeyCode::keyV)) {
-                        const uint32_t next = (static_cast<uint32_t>(st.rtCfg.lodDebugMode) + 1u) % 3u;
+                        const uint32_t next = (static_cast<uint32_t>(st.rtCfg.lodDebugMode) + 1u) % 5u;
                         st.rtCfg.lodDebugMode = static_cast<LodDebugMode>(next);
-                        static constexpr const char* kNames[3] = {"OFF (PBR)", "Geometry LOD Heatmap", "Ray-Cone Mip Heatmap"};
+                        static constexpr const char* kNames[5] = {
+                            "OFF (PBR)", "Cluster-DAG LOD Heatmap", "Cluster-ID Meshlets", "Ray-Cone Mip Heatmap", "Skeleton Update Rate"
+                        };
                         std::cout << "[LodShowcase] Debug View -> " << kNames[next] << "\n";
                         cfgDirty = true;
                     }
@@ -424,7 +426,7 @@ int main(int argc, char** argv) {
         .enableDistanceCulling = opts.enableCull,
         .lodBias               = opts.lodBias,
         .lodHysteresis         = 0.12f,
-        .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 2u))
+        .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.debugMode, 4u))
     };
 
     App app("LynnEngine — Unified Hardware RT LOD Showcase", width, height, sceneCfg);

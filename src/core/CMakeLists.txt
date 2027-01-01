@@ -1,6 +1,7 @@
 add_library(lynn_core STATIC
     Allocator.cpp
-    AccelerationStructurePackage.cpp
+    ClasPtlasPackage.cpp
+    ClusterDagBuilder.cpp
     CameraPackage.cpp
     ComputePipeline.cpp
     Core.cpp
@@ -20,6 +21,7 @@ add_library(lynn_core STATIC
     RenderScene.cpp
     Semaphore.cpp
     Shader.cpp
+    SkeletonPackage.cpp
     Surface.cpp
     Swapchain.cpp
     Texture.cpp
@@ -38,6 +40,7 @@ target_link_libraries(lynn_core PUBLIC
     glfw
     flecs::flecs
     assimp::assimp
+    meshoptimizer::meshoptimizer
 )
 
 target_compile_features(lynn_core PUBLIC cxx_std_20)

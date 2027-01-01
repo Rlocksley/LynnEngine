@@ -17,6 +17,8 @@
 #include "component/Material.hpp"
 #include "component/Light.hpp"
 #include "component/Mesh.hpp"
+#include "component/Skeleton.hpp"
+#include "component/AnimationStateMachine.hpp"
 #include "component/LodSettings.hpp"
 #include "component/Deformer.hpp"
 #include "component/InputState.hpp"
@@ -42,9 +44,15 @@ namespace Lynn {
         App(const App&) = delete;
         App& operator=(const App&) = delete;
 
-        // ---- LuEngine-parity MeshPipe & DeformPipe registration ----
-        App& registerMeshPipe(const std::string& name, const RayTracingMeshPipelineConfig& config);
+        // ---- LuEngine-parity MeshPipe, SkeletonPipe & DeformPipe registration ----
+        App& registerMeshPipe(const std::string& name,
+                              const RayTracingMeshPipelineConfig& config = {.closestHitShader = "shader/mesh_basic.rchit.spv"});
         App& unregisterMeshPipe(const std::string& name);
+
+        App& registerSkeletonPipe(const std::string& name,
+                                  const RayTracingMeshPipelineConfig& config = {.closestHitShader = "shader/mesh_basic.rchit.spv"});
+        App& unregisterSkeletonPipe(const std::string& name);
+
         App& registerDeformPipe(const std::string& name, const DeformPipeConfig& config);
         App& unregisterDeformPipe(const std::string& name);
 
@@ -53,7 +61,7 @@ namespace Lynn {
         App& setMissShader(uint32_t rayType, const std::string& shaderPath);
         App& setRayTracingConfig(const RayTracingConfig& config);
 
-        // ---- Geometry, Texture & Assimp Model asset registration ----
+        // ---- Geometry, Texture, Assimp Model & Skeleton Model registration ----
         template<typename ShapeT>
         App& registerShape(const std::string& name, bool allowBlasUpdate = false) {
             Assets::registerShape<ShapeT>(gameWorld_, name, allowBlasUpdate);
@@ -74,6 +82,18 @@ namespace Lynn {
                        const std::string& defaultPipeName = "MeshPipe::Basic",
                        bool normalizeToUnitSize = false,
                        bool autoGenerateLods = false);
+
+        App& loadSkeletonModel(const std::string& name,
+                               const std::string& filePath,
+                               const std::string& prefix = "Skeleton::",
+                               const std::string& pipelineName = "SkeletonPipe::Simple",
+                               float bakeFrameRate = 30.0f);
+
+        App& loadSkeletonAnimations(const std::string& skeletonName,
+                                    const std::string& filePath,
+                                    float bakeFrameRate = 30.0f);
+
+        uint32_t skeletonNode(const std::string& skeletonName, const std::string& nodeName) const;
 
         App& registerModelGeometry(const std::string& geometryName,
                                    const std::string& modelPath,

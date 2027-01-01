@@ -26,6 +26,7 @@ find_package(glfw3 CONFIG REQUIRED)
 find_package(glm REQUIRED)
 find_package(flecs REQUIRED)
 find_package(assimp REQUIRED)
+find_package(meshoptimizer CONFIG REQUIRED)
 
 add_subdirectory(src/core)
 add_subdirectory(src/component)

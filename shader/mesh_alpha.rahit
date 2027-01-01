@@ -5,21 +5,18 @@ hitAttributeEXT vec2 attribs;
 
 void main() {
     uint meshId = uint(gl_InstanceCustomIndexEXT);
-    uint geoId = lynnResolveActiveGeometryId(meshId);
+    uint rawCid = uint(gl_ClusterIDNV);
+    uint prim   = uint(gl_PrimitiveID);
 
-    VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
-    IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
-
-    uint prim = uint(gl_PrimitiveID);
-    uint i0 = iBuf.indices[prim * 3u + 0u];
-    uint i1 = iBuf.indices[prim * 3u + 1u];
-    uint i2 = iBuf.indices[prim * 3u + 2u];
+    Vertex v0, v1, v2;
+    uint _lod, _scid, _ustride;
+    lynnFetchClusterTriangle(rawCid, prim, v0, v1, v2, _lod, _scid, _ustride);
 
     vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
     vec2 uvScale = uMeshes.meshes[meshId].material.uvDetailParams.xy;
-    vec2 uv = (vBuf.vertices[i0].texCoord * bary.x
-             + vBuf.vertices[i1].texCoord * bary.y
-             + vBuf.vertices[i2].texCoord * bary.z) * uvScale;
+    vec2 uv = (v0.texCoord * bary.x
+             + v1.texCoord * bary.y
+             + v2.texCoord * bary.z) * uvScale;
 
     uint albedoTex = uMeshes.meshes[meshId].material.texIds0.x;
     float alpha = uMeshes.meshes[meshId].material.albedo.a

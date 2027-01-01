@@ -3,9 +3,12 @@
 
 #extension GL_EXT_ray_tracing : require
 #extension GL_EXT_ray_query : require
+#extension GL_NV_cluster_acceleration_structure : require
+#extension GL_EXT_ray_tracing_position_fetch : require
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // ---- Constants matching C++ Lynn::Constant.hpp ----
@@ -21,6 +24,8 @@ const uint LYNN_MESH_CAST_SHADOWS   = 1u << 0;
 const uint LYNN_MESH_STATIC         = 1u << 1;
 const uint LYNN_MESH_ALPHA_TESTED   = 1u << 2;
 const uint LYNN_MESH_TWO_SIDED      = 1u << 3;
+const uint LYNN_MESH_IS_SKELETON    = 1u << 4;
+const uint LYNN_MESH_DEFORMABLE     = 1u << 5;
 
 // Semantic 8-bit TLAS visibility mask bits (matches C++ Lynn::Core::MASK_*)
 const uint LYNN_VIS_PRIMARY         = 0x01u;
@@ -55,24 +60,48 @@ layout(buffer_reference, scalar) readonly buffer VertexBufferRef {
     Vertex vertices[];
 };
 
-layout(buffer_reference, scalar) readonly buffer IndexBufferRef {
-    uint indices[];
+layout(buffer_reference, scalar) readonly buffer MicroIndexBufferRef {
+    uint8_t indices[];
 };
 
+struct DynamicClusterHeader {
+    uint64_t vertexAddress; // offset  0 (8 B)
+    uint64_t indexAddress;  // offset  8 (8 B)
+    uint     lodLevel;      // offset 16 (4 B)
+    uint     packedMeta;    // offset 20 (4 B): bits[0..3]=updateStride, bits[4..31]=dagClusterId
+}; // 24 B
+
+layout(buffer_reference, scalar) readonly buffer DynamicClusterHeaderRef {
+    DynamicClusterHeader headers[];
+};
+
+struct ClusterDagNode {
+    vec4     ownGroupSphere;       // offset  0
+    vec4     parentGroupSphere;    // offset 16
+    float    ownGroupError;        // offset 32
+    float    parentGroupError;     // offset 36
+    uint64_t vertexAddress;        // offset 40
+    uint64_t indexAddress;         // offset 48
+    uint64_t sourceVertMapAddress; // offset 56
+    uint     vertexCount;          // offset 64
+    uint     triangleCount;        // offset 68
+    uint     lodLevel;             // offset 72
+    uint     flags;                // offset 76
+}; // 80 B (matches C++ Lynn::Core::ClusterDagNodeGpu)
+
 struct GeometryInfo {
-    vec4     boundingSphere; // offset  0: xyz=local center, w=local radius
-    uint64_t vertexAddress;  // offset 16
-    uint64_t indexAddress;   // offset 24
-    uint64_t blasAddress;    // offset 32
-    uint     vertexCount;    // offset 40
-    uint     indexCount;     // offset 44
-    uint     flags;          // offset 48
-    uint     lodCount;       // offset 52: 1..4
-    uvec4    lodGeometryIds; // offset 56: [0..3]
-    vec4     lodThresholds;  // offset 72: x=0->1, y=1->2, z=2->3, w=cull
-    uint     lodLevel;       // offset 88: 0..3
-    uint     _pad0;          // offset 92
-}; // 96 B (matches C++ Lynn::Core::GeometryInfo)
+    vec4     boundingSphere;      // offset  0: xyz=local center, w=local radius
+    uint     clusterOffset;       // offset 16
+    uint     clusterCount;        // offset 20
+    uint     leafClusterCount;    // offset 24
+    uint     maxDagLevel;         // offset 28
+    uint64_t sourceVertexAddress; // offset 32
+    uint64_t sourceIndexAddress;  // offset 40
+    uint     sourceVertexCount;   // offset 48
+    uint     sourceIndexCount;    // offset 52
+    uint     flags;               // offset 56
+    float    cullScreenRadius;    // offset 60
+}; // 64 B (matches C++ Lynn::Core::GeometryInfo)
 
 struct Transform {
     mat4 model;
@@ -99,7 +128,7 @@ struct Mesh {
     Material material;
     uint     transformId;      // offset 144
     uint     pipeId;           // offset 148
-    uint     geometryInfoId;   // offset 152 (canonical LOD0 GeometryInfoId)
+    uint     geometryInfoId;   // offset 152
     uint     valid;            // offset 156
     uint     localTransformId; // offset 160
     uint     flags;            // offset 164
@@ -108,13 +137,12 @@ struct Mesh {
     float    lodBias;          // offset 176
     float    cullScreenRadius; // offset 180
     float    shadowCullScale;  // offset 184
-    float    _lodPad;          // offset 188
-}; // 192 B (matches C++ Lynn::Core::Mesh)
-
-struct MeshLodRuntime {
-    uint activeGeometryInfoId; // Selected LOD GeometryInfoId matching current frame's TLAS BLAS
-    uint packedState;          // bits[0..1]=lod, bits[2..3]=cullTier, bit4=init
-}; // 8 B
+    uint     skeletonSlot;     // offset 188
+    uint     boneNodeIndex;    // offset 192
+    uint     ptlasPartition;   // offset 196
+    uint     _pad0;            // offset 200
+    uint     _pad1;            // offset 204
+}; // 208 B (matches C++ Lynn::Core::Mesh)
 
 struct Light {
     vec4 colorIntensity; // rgb=color, a=intensity
@@ -126,7 +154,14 @@ struct Light {
 }; // 48 B
 
 // ---- Unified Global Ray Tracing Descriptor Set (Set 0) ----
-layout(set = 0, binding = 0) uniform accelerationStructureEXT uTlas;
+layout(set = 0, binding = 0, scalar) uniform ClasRingGlobalsUbo {
+    uint64_t dynHeaderAddrs[5];
+    uint64_t ptlasAddress;
+    uint64_t _pad1;
+    uint64_t _pad2;
+} uClasGlobals;
+#define uTlas accelerationStructureEXT(uClasGlobals.ptlasAddress)
+
 layout(set = 0, binding = 1, rgba16f) uniform image2D uHdrOutput;
 
 layout(set = 0, binding = 2, scalar) uniform CameraUbo {
@@ -165,9 +200,9 @@ layout(set = 0, binding = 6, scalar) readonly buffer LightBuffer {
 
 layout(set = 0, binding = 7) uniform sampler2D uTextures[];
 
-layout(set = 0, binding = 8, scalar) readonly buffer MeshLodRuntimeBuffer {
-    MeshLodRuntime entries[];
-} uMeshLodRuntime;
+layout(set = 0, binding = 8, scalar) readonly buffer ClusterDagNodeBuffer {
+    ClusterDagNode nodes[];
+} uClusterNodes;
 
 layout(push_constant) uniform RtPushConstants {
     uint  frameIndex;
@@ -244,10 +279,49 @@ vec4 lynnSampleTexture(uint texId, vec2 uv, vec4 fallbackColor) {
     return lynnSampleTextureLod(texId, uv, 0.0, fallbackColor);
 }
 
-// Lock-step active GeometryInfoId lookup matching the exact BLAS intersected in this frame's TLAS!
-uint lynnResolveActiveGeometryId(uint meshId) {
-    uint activeId = uMeshLodRuntime.entries[meshId].activeGeometryInfoId;
-    return (activeId != LYNN_INVALID_INDEX) ? activeId : uMeshes.meshes[meshId].geometryInfoId;
+// Resolves ANY CLAS cluster hit (static Cluster-DAG, deformed DeformPackage, or skinned SkeletonMesh)
+// in O(1) via gl_ClusterIDNV / rayQueryGetIntersectionClusterIdNV + 8-bit micro-indices!
+void lynnResolveClusterBuffers(
+    uint rawClusterId,
+    out uint64_t outVertexAddr,
+    out uint64_t outIndexAddr,
+    out uint outLodLevel,
+    out uint outStableClusterId,
+    out uint outUpdateStride) {
+    if ((rawClusterId & 0x80000000u) == 0u) {
+        ClusterDagNode cn  = uClusterNodes.nodes[rawClusterId];
+        outVertexAddr      = cn.vertexAddress;
+        outIndexAddr       = cn.indexAddress;
+        outLodLevel        = cn.lodLevel;
+        outStableClusterId = rawClusterId;
+        outUpdateStride    = 0u;
+    } else {
+        uint ringIdx = (rawClusterId >> 28u) & 7u;
+        uint dynSlot = rawClusterId & 0x0FFFFFFFu;
+        DynamicClusterHeaderRef href = DynamicClusterHeaderRef(uClasGlobals.dynHeaderAddrs[ringIdx]);
+        DynamicClusterHeader dh = href.headers[dynSlot];
+        outVertexAddr      = dh.vertexAddress;
+        outIndexAddr       = dh.indexAddress;
+        outLodLevel        = dh.lodLevel;
+        outUpdateStride    = dh.packedMeta & 0xFu;
+        outStableClusterId = dh.packedMeta >> 4u;
+    }
+}
+
+void lynnFetchClusterTriangle(
+    uint rawClusterId, uint primId,
+    out Vertex v0, out Vertex v1, out Vertex v2,
+    out uint outLodLevel, out uint outStableClusterId, out uint outUpdateStride) {
+    uint64_t vAddr, iAddr;
+    lynnResolveClusterBuffers(rawClusterId, vAddr, iAddr, outLodLevel, outStableClusterId, outUpdateStride);
+    VertexBufferRef     vBuf = VertexBufferRef(vAddr);
+    MicroIndexBufferRef iBuf = MicroIndexBufferRef(iAddr);
+    uint i0 = uint(iBuf.indices[primId * 3u + 0u]);
+    uint i1 = uint(iBuf.indices[primId * 3u + 1u]);
+    uint i2 = uint(iBuf.indices[primId * 3u + 2u]);
+    v0 = vBuf.vertices[i0];
+    v1 = vBuf.vertices[i1];
+    v2 = vBuf.vertices[i2];
 }
 
 // Reoriented Normal Mapping (RNM) in tangent space
@@ -297,19 +371,17 @@ float lynnTraceShadowVisibility(vec3 origin, vec3 dir, float maxDist) {
                 continue;
             }
             if ((mFlags & LYNN_MESH_ALPHA_TESTED) != 0u) {
-                uint geoId = lynnResolveActiveGeometryId(meshId);
-                VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
-                IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
-                uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
-                uint i0 = iBuf.indices[prim * 3u + 0u];
-                uint i1 = iBuf.indices[prim * 3u + 1u];
-                uint i2 = iBuf.indices[prim * 3u + 2u];
+                uint rawCid = uint(rayQueryGetIntersectionClusterIdNV(rq, false));
+                uint prim   = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+                Vertex v0, v1, v2;
+                uint _lod, _scid, _ustride;
+                lynnFetchClusterTriangle(rawCid, prim, v0, v1, v2, _lod, _scid, _ustride);
                 vec2 b = rayQueryGetIntersectionBarycentricsEXT(rq, false);
                 vec3 bary = vec3(1.0 - b.x - b.y, b.x, b.y);
                 vec2 uvScale = uMeshes.meshes[meshId].material.uvDetailParams.xy;
-                vec2 uv = (vBuf.vertices[i0].texCoord * bary.x
-                         + vBuf.vertices[i1].texCoord * bary.y
-                         + vBuf.vertices[i2].texCoord * bary.z) * uvScale;
+                vec2 uv = (v0.texCoord * bary.x
+                         + v1.texCoord * bary.y
+                         + v2.texCoord * bary.z) * uvScale;
                 uint albedoTex = uMeshes.meshes[meshId].material.texIds0.x;
                 float alpha = uMeshes.meshes[meshId].material.albedo.a
                             * lynnSampleTextureLod(albedoTex, uv, 0.5, vec4(1.0)).a;
@@ -352,6 +424,8 @@ struct HitSurface {
     uint     rayConeHitPacked; // packHalf2x16(vec2(hitConeWidth, coneSpread)) -> 1 live register!
     float    computedMipLod;
     uint     lodLevel;
+    uint     stableClusterId;
+    uint     updateStride;     // 0=static/deform, 1/2/4=skinned skeleton stride, 15=rigid bone attach
     bool     frontFace;
 };
 
@@ -360,29 +434,25 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth, uint rayConePacke
     HitSurface s;
     uint meshId = uint(gl_InstanceCustomIndexEXT);
     Material mat = uMeshes.meshes[meshId].material;
+    uint mFlags  = uMeshes.meshes[meshId].flags;
+    uint boneIdx = uMeshes.meshes[meshId].boneNodeIndex;
 
-    MeshLodRuntime lodRt = uMeshLodRuntime.entries[meshId];
-    uint geoId = (lodRt.activeGeometryInfoId != LYNN_INVALID_INDEX)
-                 ? lodRt.activeGeometryInfoId
-                 : uMeshes.meshes[meshId].geometryInfoId;
-    s.lodLevel = lodRt.packedState & 0x3u;
-
-    // Direct 16-byte BDA fetch (avoids copying the 96-byte GeometryInfo struct into registers!)
-    VertexBufferRef vBuf = VertexBufferRef(uGeometries.infos[geoId].vertexAddress);
-    IndexBufferRef  iBuf = IndexBufferRef(uGeometries.infos[geoId].indexAddress);
-
-    uint prim = uint(gl_PrimitiveID);
-    uint i0 = iBuf.indices[prim * 3u + 0u];
-    uint i1 = iBuf.indices[prim * 3u + 1u];
-    uint i2 = iBuf.indices[prim * 3u + 2u];
-
-    Vertex v0 = vBuf.vertices[i0];
-    Vertex v1 = vBuf.vertices[i1];
-    Vertex v2 = vBuf.vertices[i2];
+    uint rawCid = uint(gl_ClusterIDNV);
+    uint prim   = uint(gl_PrimitiveID);
+    Vertex v0, v1, v2;
+    lynnFetchClusterTriangle(rawCid, prim, v0, v1, v2, s.lodLevel, s.stableClusterId, s.updateStride);
+    if ((mFlags & LYNN_MESH_IS_SKELETON) != 0u && boneIdx != LYNN_INVALID_INDEX) {
+        s.updateStride = 15u; // Rigid bone-attached prop (zero skinning!)
+    }
 
     vec3 bary = vec3(1.0 - attribs.x - attribs.y, attribs.x, attribs.y);
 
-    vec3 localPos    = v0.position * bary.x + v1.position * bary.y + v2.position * bary.z;
+    // Hardware RT-core Position Fetch (VK_KHR_ray_tracing_position_fetch) — zero vertex position bandwidth!
+    vec3 p0 = gl_HitTriangleVertexPositionsEXT[0];
+    vec3 p1 = gl_HitTriangleVertexPositionsEXT[1];
+    vec3 p2 = gl_HitTriangleVertexPositionsEXT[2];
+
+    vec3 localPos    = p0 * bary.x + p1 * bary.y + p2 * bary.z;
     vec3 localNorm   = lynnSafeNormalize(v0.normal * bary.x + v1.normal * bary.y + v2.normal * bary.z, vec3(0.0, 1.0, 0.0));
     vec3 localTan    = lynnSafeNormalize(v0.tangent.xyz * bary.x + v1.tangent.xyz * bary.y + v2.tangent.xyz * bary.z, vec3(1.0, 0.0, 0.0));
     float tanSign    = (v0.tangent.w < 0.0) ? -1.0 : 1.0;
@@ -394,8 +464,8 @@ HitSurface lynnFetchHitSurface(vec2 attribs, uint bounceDepth, uint rayConePacke
     s.ambient        = mat.ambient.rgb;
 
     // Geometric triangle normal & world-space triangle area for Ray-Cone Texture LOD (Ray Tracing Gems Ch. 20)
-    vec3 e1 = v1.position - v0.position;
-    vec3 e2 = v2.position - v0.position;
+    vec3 e1 = p1 - p0;
+    vec3 e2 = p2 - p0;
     vec3 localGeoN = lynnSafeNormalize(cross(e1, e2), localNorm);
 
     mat3 objToWorld3 = mat3(gl_ObjectToWorldEXT);
@@ -630,6 +700,16 @@ void lynnPropagateRayCone(inout RayPayload payload, HitSurface s, float spreadAd
     payload.rayConePacked = packHalf2x16(vec2(min(c.x, 65000.0), min(c.y + max(spreadAdd, 0.0), 1.5)));
 }
 
+vec3 lynnClusterHashColor(uint id) {
+    uint h = id * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    float r = 0.25 + 0.75 * float(h & 0xFFu) / 255.0;
+    float g = 0.25 + 0.75 * float((h >> 8u) & 0xFFu) / 255.0;
+    float b = 0.25 + 0.75 * float((h >> 16u) & 0xFFu) / 255.0;
+    return vec3(r, g, b);
+}
+
 // Live Visual Debug Heatmap Overlay (returns true to short-circuit shading cleanly on debug views)
 bool lynnApplyLodDebug(inout RayPayload payload, HitSurface s) {
     if (pc.lodDebugMode == 0u) return false;
@@ -639,18 +719,30 @@ bool lynnApplyLodDebug(inout RayPayload payload, HitSurface s) {
 
     vec3 dbgColor = vec3(0.5);
     if (pc.lodDebugMode == 1u) {
-        // Geometry / BLAS LOD Heatmap: LOD0=Emerald Green, LOD1=Yellow, LOD2=Orange, LOD3=Crimson Red
+        // Mode 1: Continuous Cluster-DAG LOD Level Heatmap (Green -> Yellow -> Orange -> Red -> Magenta)
         if (s.lodLevel == 0u)      dbgColor = vec3(0.10, 0.92, 0.30);
         else if (s.lodLevel == 1u) dbgColor = vec3(0.98, 0.88, 0.12);
         else if (s.lodLevel == 2u) dbgColor = vec3(1.00, 0.45, 0.06);
-        else                       dbgColor = vec3(0.96, 0.12, 0.16);
-    } else {
-        // Ray-Cone Mip Level Heatmap: Mip0=Blue -> Mip1.5=Cyan -> Mip3=Green -> Mip4.5=Yellow -> Mip6+=Red
+        else if (s.lodLevel == 3u) dbgColor = vec3(0.96, 0.12, 0.16);
+        else                       dbgColor = vec3(0.85, 0.15, 0.95);
+    } else if (pc.lodDebugMode == 2u) {
+        // Mode 2: Individual RTX Mega Geometry Cluster-ID Color (stable per-DAG-cluster meshlet boundaries!)
+        dbgColor = lynnClusterHashColor(s.stableClusterId + 1u);
+    } else if (pc.lodDebugMode == 3u) {
+        // Mode 3: Ray-Cone Mip Level Heatmap: Mip0=Blue -> Mip1.5=Cyan -> Mip3=Green -> Mip4.5=Yellow -> Mip6+=Red
         float t = clamp(s.computedMipLod / 6.0, 0.0, 1.0);
         if (t < 0.25)      dbgColor = mix(vec3(0.08, 0.28, 1.00), vec3(0.05, 0.88, 0.95), t * 4.0);
         else if (t < 0.50) dbgColor = mix(vec3(0.05, 0.88, 0.95), vec3(0.14, 0.92, 0.26), (t - 0.25) * 4.0);
         else if (t < 0.75) dbgColor = mix(vec3(0.14, 0.92, 0.26), vec3(1.00, 0.88, 0.10), (t - 0.50) * 4.0);
         else               dbgColor = mix(vec3(1.00, 0.88, 0.10), vec3(1.00, 0.14, 0.12), (t - 0.75) * 4.0);
+    } else {
+        // Mode 4: Skeleton Crowd Staggered Update-Rate Heatmap
+        // 1f = Emerald Green, 2f = Gold Yellow, 4f = Orange, Rigid Bone-Attached = Cyan, Static/Deform = Neutral Gray
+        if (s.updateStride == 1u)       dbgColor = vec3(0.10, 0.94, 0.34);
+        else if (s.updateStride == 2u)  dbgColor = vec3(0.98, 0.86, 0.12);
+        else if (s.updateStride == 4u)  dbgColor = vec3(1.00, 0.44, 0.06);
+        else if (s.updateStride == 15u) dbgColor = vec3(0.08, 0.88, 0.96);
+        else                            dbgColor = vec3(0.45, 0.48, 0.52);
     }
 
     payload.radiance = dbgColor * shade + vec3(rim);

@@ -64,6 +64,22 @@ namespace Lynn::Core {
         return *this;
     }
 
+    DescriptorSet& DescriptorSet::addPartitionedAccelerationStructurePerFrame(
+        uint32_t binding,
+        const std::array<VkDeviceAddress, MAX_FRAMES_IN_FLIGHT>& ptlasAddresses,
+        VkShaderStageFlags stages) {
+        BindingEntry e{};
+        e.binding = binding;
+        e.kind = ResourceKind::PartitionedAccelerationStructure;
+        e.type = VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV;
+        e.stages = stages;
+        e.count = 1u;
+        e.bindingFlags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+        e.ptlasAddresses = &ptlasAddresses;
+        bindings_.push_back(e);
+        return *this;
+    }
+
     DescriptorSet& DescriptorSet::addStorageImage(
         uint32_t binding,
         const VkImageView& imageView,
@@ -208,6 +224,7 @@ namespace Lynn::Core {
         std::deque<VkDescriptorImageInfo> imgInfos;
         std::deque<std::vector<VkDescriptorImageInfo>> imgVecInfos;
         std::deque<VkWriteDescriptorSetAccelerationStructureKHR> asInfos;
+        std::deque<VkWriteDescriptorSetPartitionedAccelerationStructureNV> ptlasInfos;
 
         for (const auto& e : bindings_) {
             VkWriteDescriptorSet w{};
@@ -236,6 +253,17 @@ namespace Lynn::Core {
                     asi.pAccelerationStructures = &(*e.accelStructs)[frameIndex];
                     asInfos.push_back(asi);
                     w.pNext = &asInfos.back();
+                    writes.push_back(w);
+                    break;
+                }
+                case ResourceKind::PartitionedAccelerationStructure: {
+                    if ((*e.ptlasAddresses)[frameIndex] == 0u) break;
+                    VkWriteDescriptorSetPartitionedAccelerationStructureNV pt{};
+                    pt.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_PARTITIONED_ACCELERATION_STRUCTURE_NV;
+                    pt.accelerationStructureCount = 1u;
+                    pt.pAccelerationStructures = &(*e.ptlasAddresses)[frameIndex];
+                    ptlasInfos.push_back(pt);
+                    w.pNext = &ptlasInfos.back();
                     writes.push_back(w);
                     break;
                 }

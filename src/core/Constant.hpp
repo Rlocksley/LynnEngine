@@ -18,12 +18,35 @@ namespace Lynn::Core {
     constexpr uint8_t  MASK_REFLECTION     = 0x02u;
     constexpr uint8_t  MASK_SHADOW_CASTER  = 0x04u;
 
-    // Asset-level Geometry/BLAS LOD capacity
+    // Asset-level Geometry/BLAS LOD capacity (legacy constant preserved for API compatibility)
     constexpr uint32_t MAX_GEOMETRY_LODS   = 4u;
 
-    // GeometryInfo flags (clean seam for future Procedural AABB / SDF .rint geometry)
-    constexpr uint32_t GEO_FLAG_DEFORMABLE      = 1u << 0;
-    constexpr uint32_t GEO_FLAG_PROCEDURAL_AABB = 1u << 1;
+    // RTX Mega Geometry (VK_NV_cluster_acceleration_structure) Cluster-DAG parameters
+    constexpr uint32_t CLUSTER_MAX_VERTICES       = 64u;
+    constexpr uint32_t CLUSTER_MAX_TRIANGLES      = 64u;
+    constexpr uint32_t CLUSTER_MIN_TRIANGLES      = 32u;
+    constexpr uint32_t CLUSTER_GROUP_TARGET_SIZE  = 4u;
+    constexpr uint32_t MAX_CLUSTER_DAG_LEVELS     = 8u;
+
+    // PTLAS (VK_NV_partitioned_acceleration_structure) partition layout
+    constexpr uint32_t PTLAS_STATIC_PARTITIONS    = 64u;
+    constexpr uint32_t PTLAS_DYNAMIC_PARTITION    = 64u;
+    constexpr uint32_t PTLAS_SKELETON_PARTITION   = 65u;
+    constexpr uint32_t PTLAS_TOTAL_PARTITIONS     = 66u;
+
+    // Skeleton animation & crowd scaling capacities (1:1 LuEngine parity)
+    constexpr uint32_t MAX_BONES_PER_SKELETON       = 128u;
+    constexpr uint32_t MATS_PER_SKELETON            = MAX_BONES_PER_SKELETON * 2u;
+    constexpr uint32_t MAX_SKELETON_ASSETS          = 128u;
+    constexpr uint32_t MAX_SKELETONS                = 2048u;
+    constexpr uint32_t MAX_SKELETON_POSES_PER_FRAME = MAX_SKELETONS * 64u;
+    constexpr uint32_t MAX_SKINNED_RING_FRAMES      = 5u; // maxUpdateStride(4) + MAX_FRAMES_IN_FLIGHT(2) - 1
+
+    // GeometryInfo flags
+    constexpr uint32_t GEO_FLAG_DEFORMABLE       = 1u << 0;
+    constexpr uint32_t GEO_FLAG_HAS_TEMPLATE     = 1u << 1;
+    constexpr uint32_t GEO_FLAG_SKELETON_SKINNED = 1u << 2;
+    constexpr uint32_t GEO_FLAG_PROCEDURAL_AABB  = 1u << 3;
 
     // GPU Compute Mesh Deformation capacities
     constexpr uint32_t MAX_DEFORM_PIPES    = 64u;
@@ -39,9 +62,11 @@ namespace Lynn::Core {
     constexpr uint32_t MAX_MESHES              = 65536u;
     constexpr uint32_t MAX_LIGHTS              = 1024u;
     constexpr uint32_t MAX_GEOMETRY_INFOS      = 16384u;
-    constexpr uint32_t MAX_MESH_VERTICES       = 4u * 1024u * 1024u;
-    constexpr uint32_t MAX_MESH_INDICES        = 12u * 1024u * 1024u;
-    constexpr VkDeviceSize DEFAULT_BLAS_SCRATCH_BUDGET_BYTES = 32ull * 1024ull * 1024ull;
+    constexpr uint32_t MAX_CLUSTER_NODES       = 262144u;
+    constexpr uint32_t MAX_MESH_VERTICES       = 8u * 1024u * 1024u;
+    constexpr uint32_t MAX_MESH_INDICES        = 24u * 1024u * 1024u;
+    constexpr uint32_t MAX_SKELETON_VERTICES   = 4u * 1024u * 1024u;
+    constexpr VkDeviceSize DEFAULT_BLAS_SCRATCH_BUDGET_BYTES = 64ull * 1024ull * 1024ull;
 
     constexpr uint32_t INVALID_INDEX = 0xFFFFFFFFu;
 

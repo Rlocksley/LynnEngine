@@ -71,7 +71,7 @@ namespace Lynn::Core {
         RayTracingPipelinePackage& operator=(const RayTracingPipelinePackage&) = delete;
 
         void buildDescriptorSet(
-            const std::array<VkAccelerationStructureKHR, MAX_FRAMES_IN_FLIGHT>& tlasArray,
+            const std::array<VkDeviceAddress, MAX_FRAMES_IN_FLIGHT>& ptlasAddresses,
             const VkImageView& hdrImageView,
             const CameraPackage& camera,
             const TransformPackage& transforms,
@@ -79,7 +79,7 @@ namespace Lynn::Core {
             const GeometryPackage& geometries,
             const LightPackage& lights,
             const TexturePackage& textures,
-            const IBufferResource& meshLodRuntimeBuffer);
+            const IBufferResource& clasGlobalsUbo);
 
         MeshPipeId registerMeshPipe(MeshPipeEntity entity, const RayTracingMeshPipelineConfig& config);
         bool unregisterMeshPipe(MeshPipeEntity entity, uint32_t frameIndex, DeferredDeletionQueue& deletionQueue);

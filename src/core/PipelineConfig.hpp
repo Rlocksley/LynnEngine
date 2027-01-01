@@ -27,9 +27,12 @@ namespace Lynn {
     };
 
     enum class LodDebugMode : uint32_t {
-        Off              = 0u, // Standard PBR + Ray Tracing
-        GeometryLodColor = 1u, // Geometry LOD Heatmap: LOD0=Green, LOD1=Yellow, LOD2=Orange, LOD3=Red
-        RayConeMipLevel  = 2u  // Ray-Cone Texture Mip Heatmap: Mip0=Blue -> Mip2=Green -> Mip4=Yellow -> Mip6+=Red
+        Off                = 0u, // Standard PBR + Hardware Ray Tracing
+        ClusterDagLodLevel = 1u, // Continuous Cluster-DAG LOD depth gradient across each mesh
+        GeometryLodColor   = 1u, // Backward-compatible alias for ClusterDagLodLevel
+        ClusterIdColor     = 2u, // Per-cluster vivid hash color (gl_ClusterIDNV meshlet boundaries)
+        RayConeMipLevel    = 3u, // Ray-Cone Texture Mip Heatmap: Mip0=Blue -> Mip6+=Red
+        SkeletonUpdateRate = 4u  // Crowd Update-Rate Heatmap: 1f=Green, 2f=Yellow, 4f=Orange, Rigid=Cyan
     };
 
     struct RayTracingConfig {
@@ -41,7 +44,9 @@ namespace Lynn {
         float        bloomThreshold{1.15f};
         bool         enableLod{true};
         bool         enableDistanceCulling{true};
+        bool         enableStaggeredSkeletonUpdates{true};
         float        lodBias{0.0f};           // Global bias (-2.0..+2.0; >0 sharper, <0 coarser)
+        float        lodErrorPixels{1.5f};    // Target Cluster-DAG screen-space geometric error in pixels
         float        lodHysteresis{0.12f};    // Anti-popping deadband fraction (0.0..0.30)
         LodDebugMode lodDebugMode{LodDebugMode::Off};
     };

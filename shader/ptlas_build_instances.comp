@@ -1,0 +1,211 @@
+#version 460
+#include "clas_common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, scalar) readonly buffer TransformBuf       { Transform transforms[]; };
+layout(set = 0, binding = 1, scalar) readonly buffer MeshBuf            { Mesh meshes[]; };
+layout(set = 0, binding = 2, scalar) readonly buffer GeoBuf             { GeometryInfo infos[]; };
+layout(set = 0, binding = 3, scalar) readonly buffer PipeInfoBuf        { RtPipeInfo pipeInfos[]; };
+layout(set = 0, binding = 4, scalar) readonly buffer SingleBlasAddrBuf  { uint64_t singleBlasAddrs[]; };
+layout(set = 0, binding = 5, scalar) readonly buffer StaticCutSlotBuf   { uint meshStaticCutSlot[]; };
+layout(set = 0, binding = 6, scalar) readonly buffer StaticCutBlasAddrs { uint64_t staticCutBlasAddrs[]; };
+// Per-mesh persistent dynamic Cluster-BLAS address (written by DeformPackage & SkeletonPackage!)
+layout(set = 0, binding = 7, scalar) readonly buffer MeshDynamicBlasBuf { uint64_t meshDynamicBlasAddrs[]; };
+// Shared-asset deformer Cluster-BLAS lookup (indexed by GeometryInfoId, 0 if not a shared deformer)
+layout(set = 0, binding = 8, scalar) readonly buffer GeoDynamicBlasBuf  { uint64_t geoDynamicBlasAddrs[]; };
+layout(set = 0, binding = 9, scalar) readonly buffer SkeletonMats       { mat4 mats[]; } uSkeletons;
+
+layout(set = 0, binding = 10, scalar) writeonly buffer PtlasWriteInstBuf {
+    VkPtlasWriteInstance writeInstances[];
+};
+
+layout(set = 0, binding = 11, scalar) buffer PtlasCmdBuf {
+    VkPtlasIndirectCmd cmd;
+    uint               cmdCount;
+    uint               _pad0;
+} ptlasIndirect;
+
+// Zero-stall GPU telemetry counters:
+// [0]=totalActive, [1]=staticInstances, [2]=deformInstances, [3]=skeletonInstances,
+// [4]=shadowOnly, [5]=fullyCulled, [6]=staticMultiLevelBlas, [7]=reserved
+layout(set = 0, binding = 12, scalar) buffer ClasCountersBuf {
+    uint counts[8];
+} clasCounters;
+
+// Zero-stall active deformable geometry bitmask (indexed by GeometryInfoId)
+layout(set = 0, binding = 13, scalar) buffer ActiveDeformBitsBuf {
+    uint bits[];
+} uActiveDeformBits;
+
+layout(push_constant) uniform PushConstants {
+    vec4     camPosAndFovTan;    // xyz=camPos, w=2*tan(fovY*0.5)
+    uint64_t writeInstBaseAddr;  // BDA of PtlasWriteInstBuf
+    uint     meshHighWater;
+    uint     maxWriteInstances;
+    float    globalLodScale;
+    uint     flags;              // bit0=enableLod, bit1=enableCulling, bit2=includeStaticPartitions
+    uint     _pad0;
+    uint     _pad1;
+} pc;
+
+void emitInstance(VkPtlasWriteInstance wi) {
+    uint outIdx = atomicAdd(ptlasIndirect.cmd.argCount, 1u);
+    if (outIdx < pc.maxWriteInstances) {
+        writeInstances[outIdx] = wi;
+    }
+    if (outIdx == 0u) {
+        ptlasIndirect.cmd.opType        = 0u; // VK_PARTITIONED_ACCELERATION_STRUCTURE_OP_TYPE_WRITE_INSTANCE_NV
+        ptlasIndirect.cmd.startAddress  = pc.writeInstBaseAddr;
+        ptlasIndirect.cmd.strideInBytes = uint64_t(104);
+        ptlasIndirect.cmdCount          = 1u;
+    }
+}
+
+VkPtlasWriteInstance makeEmptyWrite(uint instanceIdx, uint partitionIdx) {
+    VkPtlasWriteInstance wi;
+    wi.row0 = vec4(1.0, 0.0, 0.0, 0.0);
+    wi.row1 = vec4(0.0, 1.0, 0.0, 0.0);
+    wi.row2 = vec4(0.0, 0.0, 1.0, 0.0);
+    wi.aabb0 = 0.0; wi.aabb1 = 0.0; wi.aabb2 = 0.0;
+    wi.aabb3 = 0.0; wi.aabb4 = 0.0; wi.aabb5 = 0.0;
+    wi.instanceID            = instanceIdx;
+    wi.instanceMask          = 0u;
+    wi.sbtOffset             = 0u;
+    wi.instanceFlags         = 0u;
+    wi.instanceIndex         = instanceIdx;
+    wi.partitionIndex        = partitionIdx;
+    wi.accelerationStructure = uint64_t(0);
+    return wi;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.meshHighWater) return;
+
+    Mesh m = meshes[idx];
+    bool includeStatic = (pc.flags & 4u) != 0u;
+
+    if (m.valid == 0u) {
+        if (includeStatic) {
+            emitInstance(makeEmptyWrite(idx, PTLAS_DYNAMIC_PARTITION));
+        }
+        return;
+    }
+
+    GeometryInfo geo = infos[m.geometryInfoId];
+    bool isDeformGeo = ((m.flags & MESH_FLAG_DEFORMABLE) != 0u) || ((geo.flags & GEO_FLAG_DEFORMABLE) != 0u);
+    bool isStatic = (m.flags & MESH_FLAG_IS_STATIC) != 0u
+                 && (m.flags & MESH_FLAG_IS_SKELETON) == 0u
+                 && !isDeformGeo;
+    uint partIdx = m.ptlasPartition;
+    if (isDeformGeo) {
+        partIdx = PTLAS_DYNAMIC_PARTITION;
+    } else if (partIdx >= PTLAS_STATIC_PARTITIONS + 2u) {
+        partIdx = isStatic ? (idx & (PTLAS_STATIC_PARTITIONS - 1u)) : PTLAS_DYNAMIC_PARTITION;
+    }
+
+    // Fast PTLAS incremental mode: skip unchanged static partitions completely!
+    if (isStatic && !includeStatic) {
+        return;
+    }
+
+    if (geo.clusterCount == 0u) {
+        emitInstance(makeEmptyWrite(idx, partIdx));
+        return;
+    }
+
+    mat4 model = transforms[m.transformId].model * transforms[m.localTransformId].model;
+    bool isSkel = (m.flags & MESH_FLAG_IS_SKELETON) != 0u;
+    bool isSkelRigidAttach = isSkel && (m.boneNodeIndex != INVALID_INDEX);
+    bool isSkelSkinned     = isSkel && (m.boneNodeIndex == INVALID_INDEX);
+
+    if (isSkelRigidAttach && m.skeletonSlot != INVALID_INDEX && m.boneNodeIndex < MAX_BONES_PER_SKELETON) {
+        model = model * uSkeletons.mats[m.skeletonSlot * MATS_PER_SKELETON + MAX_BONES_PER_SKELETON + m.boneNodeIndex];
+    }
+
+    float maxScale = max(length(model[0].xyz), max(length(model[1].xyz), length(model[2].xyz)));
+    uint lodFlags = (m.lodClampAndFlags >> 16u) & 0xFFu;
+    bool cullEnabled = (pc.flags & 2u) != 0u;
+    float cullT = (m.cullScreenRadius >= 0.0) ? m.cullScreenRadius : geo.cullScreenRadius;
+    float effScreenFrac = 1.0;
+    uint cullTier = lynnEvaluateCullTier(
+        geo.boundingSphere, model, maxScale, pc.camPosAndFovTan.xyz, pc.camPosAndFovTan.w,
+        pc.globalLodScale, m.lodBias, cullT, m.shadowCullScale, m.flags, lodFlags, cullEnabled, effScreenFrac);
+
+    atomicAdd(clasCounters.counts[0], 1u);
+
+    if (cullTier == 2u) {
+        atomicAdd(clasCounters.counts[5], 1u);
+        emitInstance(makeEmptyWrite(idx, partIdx));
+        return;
+    }
+
+    // Resolve Cluster-BLAS address:
+    // Priority: (1) Per-mesh dynamic Cluster-BLAS (skinned skeleton or instance deformer)
+    //           (2) Shared-asset deformer Cluster-BLAS
+    //           (3) Static multi-level Cluster-DAG cut BLAS
+    //           (4) Permanent single-level static Cluster-BLAS
+    uint64_t blasAddr = uint64_t(0);
+    bool isDeform = ((m.flags & MESH_FLAG_DEFORMABLE) != 0u) || ((geo.flags & GEO_FLAG_DEFORMABLE) != 0u);
+
+    if (isSkelSkinned) {
+        blasAddr = meshDynamicBlasAddrs[idx];
+        atomicAdd(clasCounters.counts[3], 1u);
+    } else if (isDeform) {
+        uint64_t perMeshAddr = meshDynamicBlasAddrs[idx];
+        blasAddr = (perMeshAddr != uint64_t(0)) ? perMeshAddr : geoDynamicBlasAddrs[m.geometryInfoId];
+        atomicOr(uActiveDeformBits.bits[m.geometryInfoId >> 5u], 1u << (m.geometryInfoId & 31u));
+        atomicAdd(clasCounters.counts[2], 1u);
+    } else {
+        uint cutSlot = meshStaticCutSlot[idx];
+        if (cutSlot != INVALID_INDEX) {
+            blasAddr = staticCutBlasAddrs[cutSlot];
+            atomicAdd(clasCounters.counts[6], 1u);
+        } else {
+            blasAddr = singleBlasAddrs[m.geometryInfoId];
+        }
+        if (isSkelRigidAttach) {
+            atomicAdd(clasCounters.counts[3], 1u);
+        } else {
+            atomicAdd(clasCounters.counts[1], 1u);
+        }
+    }
+
+    if (blasAddr == uint64_t(0)) {
+        emitInstance(makeEmptyWrite(idx, partIdx));
+        return;
+    }
+
+    RtPipeInfo pInfo = pipeInfos[m.pipeId];
+    uint instFlags = 0u;
+    if ((pInfo.flags & RT_PIPE_FLAG_TWO_SIDED) != 0u || (m.flags & MESH_FLAG_TWO_SIDED) != 0u) {
+        instFlags |= VK_PTLAS_INST_CULL_DISABLE;
+    }
+    if ((m.flags & MESH_FLAG_ALPHA_TESTED) != 0u) {
+        instFlags |= VK_PTLAS_INST_FORCE_NO_OPAQUE;
+    } else if ((pInfo.flags & RT_PIPE_FLAG_FORCE_OPAQUE) != 0u) {
+        instFlags |= VK_PTLAS_INST_FORCE_OPAQUE;
+    }
+
+    uint mask = (m.visibilityMask & 0xFFu) & (pInfo.defaultVisibilityMask & 0xFFu);
+    if (cullTier == 1u) {
+        mask &= ~(LYNN_VIS_PRIMARY | LYNN_VIS_REFLECTION);
+        atomicAdd(clasCounters.counts[4], 1u);
+    }
+
+    VkPtlasWriteInstance wi;
+    wi.row0 = vec4(model[0][0], model[1][0], model[2][0], model[3][0]);
+    wi.row1 = vec4(model[0][1], model[1][1], model[2][1], model[3][1]);
+    wi.row2 = vec4(model[0][2], model[1][2], model[2][2], model[3][2]);
+    wi.aabb0 = 0.0; wi.aabb1 = 0.0; wi.aabb2 = 0.0;
+    wi.aabb3 = 0.0; wi.aabb4 = 0.0; wi.aabb5 = 0.0;
+    wi.instanceID            = idx & 0x00FFFFFFu;
+    wi.instanceMask          = mask;
+    wi.sbtOffset             = (m.pipeId * NUM_RAY_TYPES) & 0x00FFFFFFu;
+    wi.instanceFlags         = instFlags;
+    wi.instanceIndex         = idx;
+    wi.partitionIndex        = partIdx;
+    wi.accelerationStructure = blasAddr;
+    emitInstance(wi);
+}

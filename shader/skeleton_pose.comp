@@ -1,0 +1,84 @@
+#version 460
+// One workgroup (128 threads) per uploaded skeleton, one thread per node.
+// Converts local TRS NodePoses into global node matrices and skinning matrices:
+//   SkeletonBuffer[slot * 256 + 0..127]   = skin[i] = global[i] * inverseBind[i]
+//   SkeletonBuffer[slot * 256 + 128..255] = node[i] = global[i]
+#extension GL_EXT_scalar_block_layout : require
+
+#define MAX_BONES 128u
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct NodePose {
+    vec4 rotation; // xyzw
+    vec4 position;
+    vec4 scale;
+}; // 48 B
+
+struct SkeletonUpload {
+    uint slot;
+    uint assetId;
+    uint nodeCount;
+    uint firstPose;
+}; // 16 B
+
+struct SkeletonNode {
+    mat4 inverseBind;
+    int  parent;
+    uint isBone;
+    uint _pad0;
+    uint _pad1;
+}; // 80 B
+
+layout(set = 0, binding = 0, scalar) readonly  buffer Uploads  { SkeletonUpload uploads[]; };
+layout(set = 0, binding = 1, scalar) readonly  buffer Poses    { NodePose       poses[];   };
+layout(set = 0, binding = 2, scalar) readonly  buffer Assets   { SkeletonNode   nodes[];   };
+layout(set = 0, binding = 3, scalar) writeonly buffer Skeleton { mat4           data[];    };
+
+layout(push_constant) uniform PushConstants {
+    uint uploadCount;
+} pc;
+
+shared mat4 sLocalMatrix[MAX_BONES];
+
+mat4 toMatrix(NodePose p) {
+    vec4 q = p.rotation;
+    float xx = q.x * q.x, yy = q.y * q.y, zz = q.z * q.z;
+    float xy = q.x * q.y, xz = q.x * q.z, yz = q.y * q.z;
+    float wx = q.w * q.x, wy = q.w * q.y, wz = q.w * q.z;
+    return mat4(
+        vec4((1.0 - 2.0 * (yy + zz)) * p.scale.x, (2.0 * (xy + wz)) * p.scale.x, (2.0 * (xz - wy)) * p.scale.x, 0.0),
+        vec4((2.0 * (xy - wz)) * p.scale.y, (1.0 - 2.0 * (xx + zz)) * p.scale.y, (2.0 * (yz + wx)) * p.scale.y, 0.0),
+        vec4((2.0 * (xz + wy)) * p.scale.z, (2.0 * (yz - wx)) * p.scale.z, (1.0 - 2.0 * (xx + yy)) * p.scale.z, 0.0),
+        vec4(p.position.xyz, 1.0));
+}
+
+void main() {
+    uint uploadIdx = gl_WorkGroupID.x;
+    if (uploadIdx >= pc.uploadCount) return;
+
+    SkeletonUpload u = uploads[uploadIdx];
+    uint node = gl_LocalInvocationID.x;
+    bool valid = node < u.nodeCount;
+
+    if (valid) {
+        sLocalMatrix[node] = toMatrix(poses[u.firstPose + node]);
+    }
+    barrier();
+    if (!valid) return;
+
+    // Parents always precede children in the compacted SkeletonAsset array
+    uint assetBase = u.assetId * MAX_BONES;
+    mat4 globalMat = sLocalMatrix[node];
+    int parent = nodes[assetBase + node].parent;
+    while (parent >= 0) {
+        globalMat = sLocalMatrix[uint(parent)] * globalMat;
+        parent = nodes[assetBase + uint(parent)].parent;
+    }
+
+    uint base = u.slot * 2u * MAX_BONES;
+    data[base + MAX_BONES + node] = globalMat;
+    data[base + node] = (nodes[assetBase + node].isBone != 0u)
+        ? (globalMat * nodes[assetBase + node].inverseBind)
+        : mat4(1.0);
+}

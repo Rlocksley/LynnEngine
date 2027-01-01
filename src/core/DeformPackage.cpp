@@ -28,8 +28,7 @@ namespace Lynn::Core {
             constexpr VkBufferUsageFlags kUsage =
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
             const uint32_t cap = std::max(1024u, maxVerts);
             return {{
                 BufferRanges<Vertex::Mesh>(cap, kUsage),
@@ -60,7 +59,6 @@ namespace Lynn::Core {
             std::memset(targetGpuBuffer_.data(f), 0, sizeof(DeformTargetGpu) * maxDeformTargets_ * MAX_DEFORM_PASSES);
         }
 
-        // Zero-initialize dummy aux buffer & normal accum buffers once
         {
             Command initCmd;
             initCmd.begin();
@@ -77,7 +75,6 @@ namespace Lynn::Core {
             initCmd.waitForFence();
         }
 
-        // Build unified global DescriptorSet shared by ALL DeformPipes & built-in Normal Recompute passes
         deformDescrSet_
             .addStorageBuffer(0u, targetGpuBuffer_, VK_SHADER_STAGE_COMPUTE_BIT)
             .addUniformBuffer(1u, camera.getCameraBuffer(), VK_SHADER_STAGE_COMPUTE_BIT)
@@ -146,65 +143,58 @@ namespace Lynn::Core {
         }
     }
 
-    void DeformPackage::initTierFrameSlot(
-        DeformGroup& group,
-        uint32_t tierIdx,
-        uint32_t frameIndex,
-        GeometryPackage& geometries,
-        AccelerationStructurePackage& accelStruct) {
-        TierSlot& tier = group.tiers[tierIdx];
-        if (tier.slotAllocated[frameIndex]) return;
-
-        const uint32_t vCount = tier.templateInfo.vertexCount;
-        const VertexRange outRange = outVertexBuffers_[frameIndex].allocate(vCount);
-        const uint64_t outAddr = outVertexBuffers_[frameIndex].address +
-                                 static_cast<uint64_t>(outRange.offset) * sizeof(Vertex::Mesh);
-
-        const GeometryInfoId frameGeoId = geometries.addExternalGeometryView(
-            tier.templateInfo, outAddr, GEO_FLAG_DEFORMABLE);
-        accelStruct.onGeometryAdded(frameGeoId, geometries, /*allowUpdate=*/true);
-        accelStruct.setDeformGeoRedirect(frameIndex, tier.baseGeoId, frameGeoId);
-
-        tier.outRanges[frameIndex]     = outRange;
-        tier.frameGeoIds[frameIndex]   = frameGeoId;
-        tier.slotAllocated[frameIndex] = true;
-        tier.slotCopied[frameIndex]    = false;
-        tier.blasQueued[frameIndex]    = true;
+    void DeformPackage::initGroupFrameSlot(DeformGroup& group, uint32_t frameIndex) {
+        if (group.slotAllocated[frameIndex]) return;
+        const VertexRange outRange = outVertexBuffers_[frameIndex].allocate(group.sourceVertexCount);
+        group.outRanges[frameIndex]     = outRange;
+        group.slotAllocated[frameIndex] = true;
+        group.slotCopied[frameIndex]    = false;
 
         pendingRestCopies_[frameIndex].push_back(PendingRestCopy{
-            .srcRestRange = tier.restRange,
+            .srcRestRange = group.restSourceRange,
             .dstOutRange  = outRange,
-            .groupEntity  = group.targetEntity,
-            .tierIndex    = tierIdx
+            .groupEntity  = group.targetEntity
         });
     }
 
     void DeformPackage::createGroupInternal(
         TargetEntity targetEntity,
         bool isMeshInstance,
-        GeometryInfoId assetBaseGeoId,
+        GeometryInfoId assetGeoId,
         const DeformerDesc& desc,
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
-
-        const auto assetLodIds = geometries.getAllLodGeometryIds(assetBaseGeoId);
-        if (assetLodIds.empty()) return;
-
-        std::vector<GeometryInfoId> workingLodIds = assetLodIds;
-        if (isMeshInstance) {
-            workingLodIds = geometries.addForkedLodChainView(assetLodIds);
-            meshes.setMeshGeometryInfoId(targetEntity, workingLodIds[0]);
+        (void)deletionQueue;
+        if (!geometries.hasSourceMesh(assetGeoId)) {
+            LYNN_LOGW("DeformPackage", "createGroupInternal",
+                "GeometryInfoId=" + std::to_string(assetGeoId) +
+                " was not registered with allowBlasUpdate/allowDeform=true; skipping deformer.");
+            return;
         }
 
+        const GeometryInfo& gInfo = geometries.getGeometryInfo(assetGeoId);
+
         DeformGroup group{};
-        group.targetEntity       = targetEntity;
-        group.isMeshInstance     = isMeshInstance;
-        group.originalAssetGeoId = assetBaseGeoId;
-        group.desc               = desc;
-        group.alive              = true;
+        group.targetEntity         = targetEntity;
+        group.isMeshInstance       = isMeshInstance;
+        group.meshId               = isMeshInstance ? meshes.getMeshId(targetEntity) : INVALID_INDEX;
+        group.geoInfoId            = assetGeoId;
+        group.restSourceRange      = geometries.getSourceVertexRange(assetGeoId);
+        group.restSourceVertexAddr = gInfo.sourceVertexAddress;
+        group.restSourceIndexAddr  = gInfo.sourceIndexAddress;
+        group.sourceVertexCount    = gInfo.sourceVertexCount;
+        group.sourceIndexCount     = gInfo.sourceIndexCount;
+        group.desc                 = desc;
+        group.gpuTargetSlot        = allocateGpuTargetSlot();
+        group.graceFrames          = MAX_FRAMES_IN_FLIGHT + 3u;
+        group.alive                = true;
+
+        if (isMeshInstance) {
+            meshes.setMeshFlagsBit(targetEntity, MESH_FLAG_DEFORMABLE, true);
+        }
 
         if (desc.auxSizeBytes > 0u) {
             const uint32_t alignedBytes = static_cast<uint32_t>(alignUp(std::max(16u, desc.auxSizeBytes), 16u));
@@ -218,37 +208,20 @@ namespace Lynn::Core {
             group.auxNeedsZeroInit = true;
         }
 
-        group.tiers.resize(workingLodIds.size());
-        for (size_t t = 0; t < workingLodIds.size(); ++t) {
-            TierSlot& tier = group.tiers[t];
-            tier.baseGeoId     = workingLodIds[t];
-            tier.restRange     = geometries.getVertexRange(assetLodIds[t]);
-            tier.templateInfo  = geometries.getGeometryInfo(assetLodIds[t]);
-            tier.gpuTargetSlot = allocateGpuTargetSlot();
-            tier.simStepIndex  = 0u;
-            tier.graceFrames   = MAX_FRAMES_IN_FLIGHT + 2u;
-        }
-
         auto [it, inserted] = groups_.emplace(targetEntity, std::move(group));
         ++activeDeformerCount_;
 
-        // Initialize ONLY current frameIndex's output slice & BLAS now (100% SyncVal-safe!);
-        // the other frame slot initializes automatically in processPendingFrameInits() on the next frame!
-        for (uint32_t t = 0; t < static_cast<uint32_t>(it->second.tiers.size()); ++t) {
-            initTierFrameSlot(it->second, t, frameIndex, geometries, accelStruct);
-        }
-        accelStruct.markTlasDirty();
-        (void)deletionQueue;
+        initGroupFrameSlot(it->second, frameIndex);
+        clasPtlas.markPtlasDirty(true);
     }
 
     void DeformPackage::destroyGroupInternal(
         DeformGroup& group,
         uint32_t frameIndex,
-        GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue,
-        bool restoreMeshGeo) {
+        bool restoreMeshFlag) {
         if (!group.alive) return;
         group.alive = false;
         if (activeDeformerCount_ > 0u) --activeDeformerCount_;
@@ -258,46 +231,37 @@ namespace Lynn::Core {
             std::erase_if(pendingRestCopies_[f], [ent](const PendingRestCopy& c) { return c.groupEntity == ent; });
         }
 
-        if (group.isMeshInstance && restoreMeshGeo && meshes.hasMesh(ent)) {
-            meshes.setMeshGeometryInfoId(ent, group.originalAssetGeoId);
+        if (group.isMeshInstance) {
+            if (group.meshId != INVALID_INDEX) {
+                clasPtlas.clearMeshDynamicBlasSlot(group.meshId);
+            }
+            if (restoreMeshFlag && meshes.hasMesh(ent)) {
+                meshes.setMeshFlagsBit(ent, MESH_FLAG_DEFORMABLE, false);
+            }
+        } else if (group.geoInfoId != INVALID_INDEX) {
+            clasPtlas.clearGeoDynamicBlasSlot(group.geoInfoId);
         }
 
-        for (size_t t = 0; t < group.tiers.size(); ++t) {
-            TierSlot& tier = group.tiers[t];
-            accelStruct.clearDeformGeoRedirect(tier.baseGeoId);
-
-            for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
-                if (tier.slotAllocated[f]) {
-                    const GeometryInfoId fGeo = tier.frameGeoIds[f];
-                    const VertexRange    vRng = tier.outRanges[f];
-                    accelStruct.onGeometryRemoved(fGeo, frameIndex, deletionQueue);
-                    geometries.removeExternalGeometryView(fGeo, frameIndex, deletionQueue, false);
-                    deletionQueue.enqueue(frameIndex, [this, f, vRng]() {
-                        outVertexBuffers_[f].free(vRng);
-                    });
-                    tier.slotAllocated[f] = false;
-                    tier.frameGeoIds[f]   = INVALID_INDEX;
-                }
+        for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+            if (group.slotAllocated[f]) {
+                const VertexRange vRng = group.outRanges[f];
+                deletionQueue.enqueue(frameIndex, [this, f, vRng]() {
+                    outVertexBuffers_[f].free(vRng);
+                });
+                group.slotAllocated[f] = false;
             }
-
-            if (group.isMeshInstance) {
-                geometries.removeExternalGeometryView(
-                    tier.baseGeoId, frameIndex, deletionQueue, /*decrementLodChainCount=*/(t == 0u));
-            }
-
-            const uint32_t gpuSlot = tier.gpuTargetSlot;
-            deletionQueue.enqueue(frameIndex, [this, gpuSlot]() {
-                freeGpuTargetSlot(gpuSlot);
-            });
-            tier.gpuTargetSlot = INVALID_INDEX;
         }
+
+        const uint32_t gpuSlot = group.gpuTargetSlot;
+        deletionQueue.enqueue(frameIndex, [this, gpuSlot]() { freeGpuTargetSlot(gpuSlot); });
+        group.gpuTargetSlot = INVALID_INDEX;
 
         if (group.auxBuffer) {
             auto oldAux = std::move(group.auxBuffer);
             std::erase_if(pendingAuxUploads_, [&](const PendingAuxUpload& u) { return u.dstBuffer == oldAux; });
             deletionQueue.enqueue(frameIndex, [b = std::move(oldAux)]() mutable { b.reset(); });
         }
-        accelStruct.markTlasDirty();
+        clasPtlas.markPtlasDirty(true);
     }
 
     void DeformPackage::attachOrUpdateDeformer(
@@ -307,7 +271,7 @@ namespace Lynn::Core {
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
 
         auto existing = groups_.find(targetEntity);
@@ -315,7 +279,6 @@ namespace Lynn::Core {
             DeformGroup& g = existing->second;
             const bool auxChanged = (desc.auxSizeBytes != g.desc.auxSizeBytes);
             if (!auxChanged && g.isMeshInstance == isMeshInstance) {
-                // Fast zero-allocation live update (params, pause, subrange, rebuildInterval!)
                 bool subrangeChanged = (desc.passes.size() != g.desc.passes.size());
                 if (!subrangeChanged) {
                     for (size_t i = 0; i < desc.passes.size(); ++i) {
@@ -328,49 +291,41 @@ namespace Lynn::Core {
                 }
                 g.desc = desc;
                 if (subrangeChanged) {
-                    // Re-sync rest pose into allocated output slots so newly excluded vertices return to rest cleanly
-                    for (uint32_t t = 0; t < static_cast<uint32_t>(g.tiers.size()); ++t) {
-                        for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; ++f) {
-                            if (g.tiers[t].slotAllocated[f]) {
-                                pendingRestCopies_[f].push_back(PendingRestCopy{
-                                    .srcRestRange = g.tiers[t].restRange,
-                                    .dstOutRange  = g.tiers[t].outRanges[f],
-                                    .groupEntity  = targetEntity,
-                                    .tierIndex    = t
-                                });
-                            }
+                    for (uint32_t f = 0u; f < MAX_FRAMES_IN_FLIGHT; ++f) {
+                        if (g.slotAllocated[f]) {
+                            pendingRestCopies_[f].push_back(PendingRestCopy{
+                                .srcRestRange = g.restSourceRange,
+                                .dstOutRange  = g.outRanges[f],
+                                .groupEntity  = targetEntity
+                            });
                         }
                     }
                 }
                 if (desc.enabled && !desc.paused) {
-                    for (auto& tier : g.tiers) {
-                        tier.graceFrames = std::max(tier.graceFrames, 2u);
-                    }
-                    accelStruct.markTlasDirty();
+                    g.graceFrames = std::max(g.graceFrames, 2u);
+                    clasPtlas.markDynamicPtlasDirty();
                 }
                 return;
             }
-            // Aux size or ownership mode changed -> rebuild cleanly via DeferredDeletionQueue
-            const GeometryInfoId origGeo = g.isMeshInstance ? g.originalAssetGeoId : geometries.getGeometryInfoId(targetEntity);
-            destroyGroupInternal(g, frameIndex, geometries, meshes, accelStruct, deletionQueue, true);
+            const GeometryInfoId origGeo = g.geoInfoId;
+            destroyGroupInternal(g, frameIndex, meshes, clasPtlas, deletionQueue, true);
             groups_.erase(existing);
-            createGroupInternal(targetEntity, isMeshInstance, origGeo, desc, frameIndex, geometries, meshes, accelStruct, deletionQueue);
+            createGroupInternal(targetEntity, isMeshInstance, origGeo, desc, frameIndex, geometries, meshes, clasPtlas, deletionQueue);
             return;
         }
 
         if (isMeshInstance) {
             if (!meshes.hasMesh(targetEntity)) {
-                // CreateMesh hasn't been processed yet -> park until onMeshCreated() fires!
                 pendingInstanceDeformers_[targetEntity] = desc;
                 return;
             }
             const GeometryInfoId assetGeoId = meshes.getMeshGeometryInfoId(targetEntity);
             if (assetGeoId == INVALID_INDEX) return;
-            createGroupInternal(targetEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, accelStruct, deletionQueue);
+            createGroupInternal(targetEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, clasPtlas, deletionQueue);
         } else {
             if (!geometries.hasGeometry(targetEntity)) return;
             const GeometryInfoId assetGeoId = geometries.getGeometryInfoId(targetEntity);
-            createGroupInternal(targetEntity, false, assetGeoId, desc, frameIndex, geometries, meshes, accelStruct, deletionQueue);
+            createGroupInternal(targetEntity, false, assetGeoId, desc, frameIndex, geometries, meshes, clasPtlas, deletionQueue);
         }
     }
 
@@ -395,12 +350,13 @@ namespace Lynn::Core {
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
+        (void)geometries;
         pendingInstanceDeformers_.erase(targetEntity);
         const auto it = groups_.find(targetEntity);
         if (it == groups_.end()) return;
-        destroyGroupInternal(it->second, frameIndex, geometries, meshes, accelStruct, deletionQueue, true);
+        destroyGroupInternal(it->second, frameIndex, meshes, clasPtlas, deletionQueue, true);
         groups_.erase(it);
     }
 
@@ -410,29 +366,26 @@ namespace Lynn::Core {
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
-        // Case 1: Pending per-instance deformer arrived before CreateMesh
         const auto pend = pendingInstanceDeformers_.find(meshEntity);
         if (pend != pendingInstanceDeformers_.end()) {
             DeformerDesc desc = std::move(pend->second);
             pendingInstanceDeformers_.erase(pend);
-            createGroupInternal(meshEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, accelStruct, deletionQueue);
+            createGroupInternal(meshEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, clasPtlas, deletionQueue);
             return;
         }
 
-        // Case 2: Mesh entity already has an active instance deformer (e.g. material/transform changed -> CreateMesh re-sent)
         const auto it = groups_.find(meshEntity);
         if (it != groups_.end() && it->second.alive && it->second.isMeshInstance) {
-            if (it->second.originalAssetGeoId == assetGeoId) {
-                // Re-apply the forked GeometryInfoId so MeshPackage keeps pointing at our unique deformable chain!
-                meshes.setMeshGeometryInfoId(meshEntity, it->second.tiers[0].baseGeoId);
+            if (it->second.geoInfoId == assetGeoId) {
+                it->second.meshId = meshes.getMeshId(meshEntity);
+                meshes.setMeshFlagsBit(meshEntity, MESH_FLAG_DEFORMABLE, true);
             } else {
-                // Underlying geometry asset changed -> fork new geometry cleanly
                 DeformerDesc desc = it->second.desc;
-                destroyGroupInternal(it->second, frameIndex, geometries, meshes, accelStruct, deletionQueue, false);
+                destroyGroupInternal(it->second, frameIndex, meshes, clasPtlas, deletionQueue, false);
                 groups_.erase(it);
-                createGroupInternal(meshEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, accelStruct, deletionQueue);
+                createGroupInternal(meshEntity, true, assetGeoId, desc, frameIndex, geometries, meshes, clasPtlas, deletionQueue);
             }
         }
     }
@@ -442,12 +395,13 @@ namespace Lynn::Core {
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
+        (void)geometries;
         pendingInstanceDeformers_.erase(meshEntity);
         const auto it = groups_.find(meshEntity);
         if (it == groups_.end()) return;
-        destroyGroupInternal(it->second, frameIndex, geometries, meshes, accelStruct, deletionQueue, false);
+        destroyGroupInternal(it->second, frameIndex, meshes, clasPtlas, deletionQueue, false);
         groups_.erase(it);
     }
 
@@ -456,24 +410,26 @@ namespace Lynn::Core {
         uint32_t frameIndex,
         GeometryPackage& geometries,
         MeshPackage& meshes,
-        AccelerationStructurePackage& accelStruct,
+        ClasPtlasPackage& clasPtlas,
         DeferredDeletionQueue& deletionQueue) {
-        const auto it = groups_.find(geoEntity);
-        if (it == groups_.end()) return;
-        destroyGroupInternal(it->second, frameIndex, geometries, meshes, accelStruct, deletionQueue, false);
-        groups_.erase(it);
+        const GeometryInfoId removedGeoId = geometries.hasGeometry(geoEntity)
+            ? geometries.getGeometryInfoId(geoEntity)
+            : INVALID_INDEX;
+        for (auto it = groups_.begin(); it != groups_.end(); ) {
+            if (it->first == geoEntity || (removedGeoId != INVALID_INDEX && it->second.geoInfoId == removedGeoId)) {
+                destroyGroupInternal(it->second, frameIndex, meshes, clasPtlas, deletionQueue, false);
+                it = groups_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
-    void DeformPackage::processPendingFrameInits(
-        uint32_t frameIndex,
-        GeometryPackage& geometries,
-        AccelerationStructurePackage& accelStruct) {
+    void DeformPackage::processPendingFrameInits(uint32_t frameIndex) {
         for (auto& [ent, group] : groups_) {
             if (!group.alive) continue;
-            for (uint32_t t = 0; t < static_cast<uint32_t>(group.tiers.size()); ++t) {
-                if (!group.tiers[t].slotAllocated[frameIndex]) {
-                    initTierFrameSlot(group, t, frameIndex, geometries, accelStruct);
-                }
+            if (!group.slotAllocated[frameIndex]) {
+                initGroupFrameSlot(group, frameIndex);
             }
         }
     }
@@ -488,10 +444,9 @@ namespace Lynn::Core {
         const Command& cmd) {
         frameAuxStaging_[frameIndex].clear();
 
-        // 1. One-time RestPose -> OutVertex[frameIndex] buffer copies (guarantees subrange vertices outside range are exact rest pose!)
         auto& copies = pendingRestCopies_[frameIndex];
         if (!copies.empty()) {
-            const VkBuffer srcBuf = geometries.getVertexBuffer().vkBuffer;
+            const VkBuffer srcBuf = geometries.getSourceVertexBuffer().vkBuffer;
             const VkBuffer dstBuf = outVertexBuffers_[frameIndex].vkBuffer;
             for (const auto& c : copies) {
                 VkBufferCopy region{};
@@ -501,14 +456,13 @@ namespace Lynn::Core {
                 vkCmdCopyBuffer(cmd.vkCommandBuffer, srcBuf, dstBuf, 1u, &region);
 
                 const auto it = groups_.find(c.groupEntity);
-                if (it != groups_.end() && c.tierIndex < it->second.tiers.size()) {
-                    it->second.tiers[c.tierIndex].slotCopied[frameIndex] = true;
+                if (it != groups_.end()) {
+                    it->second.slotCopied[frameIndex] = true;
                 }
             }
             copies.clear();
         }
 
-        // 2. Zero-initialize newly created Aux SSBOs before any CPU uploads or compute passes
         bool anyAuxZeroed = false;
         for (auto& [ent, group] : groups_) {
             if (group.alive && group.auxBuffer && group.auxNeedsZeroInit) {
@@ -523,7 +477,6 @@ namespace Lynn::Core {
                 VK_PIPELINE_STAGE_2_COPY_BIT,  VK_ACCESS_2_TRANSFER_WRITE_BIT);
         }
 
-        // 3. Live Aux SSBO uploads (e.g. splash impulses, morph weights, skeletal matrices)
         for (const auto& u : pendingAuxUploads_) {
             if (!u.dstBuffer || u.bytes.empty()) continue;
             BufferInterface<uint8_t> staging(static_cast<uint32_t>(u.bytes.size()), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
@@ -538,17 +491,17 @@ namespace Lynn::Core {
         pendingAuxUploads_.clear();
     }
 
-    const std::vector<BlasRefitRequest>& DeformPackage::recordDeformations(
+    const std::vector<DeformClasBuildRequest>& DeformPackage::recordDeformations(
         uint32_t frameIndex,
         float elapsedTime,
         float deltaTime,
         const TexturePackage& textures,
-        const AccelerationStructurePackage& accelStruct,
+        const ClasPtlasPackage& clasPtlas,
         const Command& cmd) {
 
-        frameRefitRequests_.clear();
+        frameClasRequests_.clear();
         ranDeformationThisFrame_ = false;
-        if (groups_.empty()) return frameRefitRequests_;
+        if (groups_.empty()) return frameClasRequests_;
 
         const uint32_t prevFrame = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
         const VkDescriptorSet ds = deformDescrSet_.getVkDescriptorSet(frameIndex);
@@ -558,196 +511,204 @@ namespace Lynn::Core {
         bool boundDescriptor = false;
 
         for (auto& [ent, group] : groups_) {
-            if (!group.alive || !group.desc.enabled || group.desc.paused || group.desc.passes.empty()) continue;
+            if (!group.alive || !group.desc.enabled || group.desc.passes.empty()) continue;
+            if (!group.slotAllocated[frameIndex] || !group.slotCopied[frameIndex]) continue;
+
+            const bool inGrace = (group.graceFrames > 0u);
+            if (!inGrace && !clasPtlas.isDeformGeoActive(group.geoInfoId)) {
+                continue;
+            }
+
+            // When paused, skip compute DeformPipes completely (Def: 0.00ms!) while refreshing
+            // the frozen CLAS inside the 5-slot ring every 2nd frame so it never expires!
+            if (group.desc.paused) {
+                ++group.pausedRefreshCounter;
+                if ((group.pausedRefreshCounter & 1u) == 0u) {
+                    const uint32_t frozenFrame = group.slotCopied[group.lastWrittenFrame] ? group.lastWrittenFrame : frameIndex;
+                    const uint64_t frozenAddr  = outVertexBuffers_[frozenFrame].address +
+                                                 static_cast<uint64_t>(group.outRanges[frozenFrame].offset) * sizeof(Vertex::Mesh);
+                    frameClasRequests_.push_back(DeformClasBuildRequest{
+                        .dstIndex               = group.isMeshInstance ? group.meshId : group.geoInfoId,
+                        .isMeshInstance         = group.isMeshInstance,
+                        .geometryInfoId         = group.geoInfoId,
+                        .deformedSourceVertAddr = frozenAddr
+                    });
+                }
+                continue;
+            }
 
             const uint32_t passCount = std::min<uint32_t>(
                 static_cast<uint32_t>(group.desc.passes.size()), MAX_DEFORM_PASSES);
 
-            for (auto& tier : group.tiers) {
-                if (!tier.slotAllocated[frameIndex] || !tier.slotCopied[frameIndex]) continue;
+            const uint32_t vCount = group.sourceVertexCount;
+            const uint32_t iCount = group.sourceIndexCount;
+            const uint64_t restAddr = group.restSourceVertexAddr;
+            const uint64_t outAddr  = outVertexBuffers_[frameIndex].address +
+                                      static_cast<uint64_t>(group.outRanges[frameIndex].offset) * sizeof(Vertex::Mesh);
+            const bool hasPrev = (group.simStepIndex > 0u) && group.slotAllocated[prevFrame] && group.slotCopied[prevFrame];
+            const uint64_t prevAddr = hasPrev
+                ? (outVertexBuffers_[prevFrame].address +
+                   static_cast<uint64_t>(group.outRanges[prevFrame].offset) * sizeof(Vertex::Mesh))
+                : restAddr;
 
-                // LOD & Cull-Aware Skipping: skip compute & BLAS refit for culled or inactive LOD tiers!
-                const bool inGrace = (tier.graceFrames > 0u);
-                if (!inGrace && !accelStruct.isDeformGeoActive(tier.baseGeoId)) {
-                    continue;
+            const uint64_t auxAddr  = group.auxBuffer ? group.auxBuffer->address : dummyAuxBuffer_->address;
+            const uint32_t auxElems = group.auxBuffer ? (group.auxSizeBytes / 16u) : 0u;
+
+            if (!boundDescriptor) {
+                vkCmdBindDescriptorSets(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    layout, 0u, 1u, &ds, 0u, nullptr);
+                boundDescriptor = true;
+            }
+
+            bool groupRanAnyPass = false;
+            bool needAutoNormals = false;
+            uint32_t lastValidGpuIdx = 0u;
+            uint32_t normSubOffset = 0u;
+            uint32_t normSubCount  = vCount;
+
+            for (uint32_t pIdx = 0u; pIdx < passCount; ++pIdx) {
+                const DeformPassDesc& pass = group.desc.passes[pIdx];
+                const auto pipeIt = pipes_.find(pass.pipe);
+                if (pipeIt == pipes_.end() || !pipeIt->second.alive || !pipeIt->second.pipeline) continue;
+
+                const uint32_t subOff = std::min(pass.subrangeOffset, vCount);
+                const uint32_t rem    = vCount - subOff;
+                const uint32_t subCnt = (pass.subrangeCount == 0u) ? rem : std::min(pass.subrangeCount, rem);
+                if (subCnt == 0u) continue;
+
+                if (groupRanAnyPass) {
+                    recordMemoryBarrier2(cmd.vkCommandBuffer,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
                 }
 
-                const uint32_t vCount = tier.templateInfo.vertexCount;
-                const uint32_t iCount = tier.templateInfo.indexCount;
-                const uint64_t restAddr = tier.templateInfo.vertexAddress;
-                const uint64_t outAddr  = outVertexBuffers_[frameIndex].address +
-                                          static_cast<uint64_t>(tier.outRanges[frameIndex].offset) * sizeof(Vertex::Mesh);
-                const bool hasPrev = (tier.simStepIndex > 0u) && tier.slotAllocated[prevFrame] && tier.slotCopied[prevFrame];
-                const uint64_t prevAddr = hasPrev
-                    ? (outVertexBuffers_[prevFrame].address +
-                       static_cast<uint64_t>(tier.outRanges[prevFrame].offset) * sizeof(Vertex::Mesh))
-                    : restAddr;
-
-                const uint64_t auxAddr = group.auxBuffer ? group.auxBuffer->address : dummyAuxBuffer_->address;
-                const uint32_t auxElems = group.auxBuffer ? (group.auxSizeBytes / 16u) : 0u;
-
-                if (!boundDescriptor) {
-                    vkCmdBindDescriptorSets(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                        layout, 0u, 1u, &ds, 0u, nullptr);
-                    boundDescriptor = true;
+                uint32_t maskTexId = INVALID_INDEX;
+                if (pass.maskTexture != 0u) {
+                    maskTexId = textures.getTextureId(pass.maskTexture);
                 }
 
-                bool tierRanAnyPass = false;
-                bool needAutoNormals = false;
-                uint32_t lastValidGpuIdx = 0u;
-                uint32_t normSubOffset = 0u;
-                uint32_t normSubCount  = vCount;
+                uint32_t flags = DEFORM_FLAG_ACTIVE;
+                if (pass.recomputeNormals || pipeIt->second.recomputeNormals) flags |= DEFORM_FLAG_RECOMPUTE_N;
+                if (group.auxBuffer)            flags |= DEFORM_FLAG_HAS_AUX;
+                if (maskTexId != INVALID_INDEX) flags |= DEFORM_FLAG_HAS_MASK_TEX;
+                if (!hasPrev)                   flags |= DEFORM_FLAG_INIT_FRAME;
 
-                for (uint32_t pIdx = 0u; pIdx < passCount; ++pIdx) {
-                    const DeformPassDesc& pass = group.desc.passes[pIdx];
-                    const auto pipeIt = pipes_.find(pass.pipe);
-                    if (pipeIt == pipes_.end() || !pipeIt->second.alive || !pipeIt->second.pipeline) continue;
+                DeformTargetGpu td{};
+                td.restVertexAddress = restAddr;
+                td.prevVertexAddress = prevAddr;
+                td.outVertexAddress  = outAddr;
+                td.indexAddress      = group.restSourceIndexAddr;
+                td.auxAddress        = auxAddr;
+                td.vertexCount       = vCount;
+                td.indexCount        = iCount;
+                td.subrangeOffset    = subOff;
+                td.subrangeCount     = subCnt;
+                td.maskTextureId     = maskTexId;
+                td.auxElementCount   = auxElems;
+                td.flags             = flags;
+                td.simStepIndex      = group.simStepIndex;
+                td.gridDims          = glm::vec2(static_cast<float>(group.desc.gridDims.x),
+                                                 static_cast<float>(group.desc.gridDims.y));
+                for (uint32_t k = 0u; k < MAX_DEFORM_PARAMS; ++k) {
+                    td.params[k] = pass.params[k];
+                }
 
-                    const uint32_t subOff = std::min(pass.subrangeOffset, vCount);
-                    const uint32_t rem    = vCount - subOff;
-                    const uint32_t subCnt = (pass.subrangeCount == 0u) ? rem : std::min(pass.subrangeCount, rem);
-                    if (subCnt == 0u) continue;
+                const uint32_t gpuIdx = group.gpuTargetSlot * MAX_DEFORM_PASSES + pIdx;
+                gpuTargets[gpuIdx] = td;
 
-                    if (tierRanAnyPass) {
-                        // Barrier between stacked deformer passes writing/reading the same output slice or Aux SSBO
-                        recordMemoryBarrier2(cmd.vkCommandBuffer,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-                    }
+                DeformPushConstants pc{};
+                pc.targetId       = gpuIdx;
+                pc.passIndex      = pIdx;
+                pc.dispatchOffset = subOff;
+                pc.dispatchCount  = subCnt;
+                pc.time           = elapsedTime;
+                pc.deltaTime      = std::clamp(deltaTime, 0.0001f, 0.05f);
+                pc.frameIndex     = frameIndex;
+                pc.flags          = flags;
 
-                    uint32_t maskTexId = INVALID_INDEX;
-                    if (pass.maskTexture != 0u) {
-                        maskTexId = textures.getTextureId(pass.maskTexture);
-                    }
+                vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipeIt->second.pipeline->getVkPipeline());
+                vkCmdPushConstants(cmd.vkCommandBuffer, layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pc);
+                vkCmdDispatch(cmd.vkCommandBuffer, (subCnt + 63u) / 64u, 1u, 1u);
 
-                    uint32_t flags = DEFORM_FLAG_ACTIVE;
-                    if (pass.recomputeNormals || pipeIt->second.recomputeNormals) flags |= DEFORM_FLAG_RECOMPUTE_N;
-                    if (group.auxBuffer)          flags |= DEFORM_FLAG_HAS_AUX;
-                    if (maskTexId != INVALID_INDEX) flags |= DEFORM_FLAG_HAS_MASK_TEX;
-                    if (!hasPrev)                 flags |= DEFORM_FLAG_INIT_FRAME;
+                groupRanAnyPass = true;
+                lastValidGpuIdx = gpuIdx;
+                if (pass.recomputeNormals || pipeIt->second.recomputeNormals) {
+                    needAutoNormals = true;
+                    normSubOffset   = (passCount == 1u) ? subOff : 0u;
+                    normSubCount    = (passCount == 1u) ? subCnt : vCount;
+                }
+            }
 
-                    DeformTargetGpu td{};
-                    td.restVertexAddress = restAddr;
-                    td.prevVertexAddress = prevAddr;
-                    td.outVertexAddress  = outAddr;
-                    td.indexAddress      = tier.templateInfo.indexAddress;
-                    td.auxAddress        = auxAddr;
-                    td.vertexCount       = vCount;
-                    td.indexCount        = iCount;
-                    td.subrangeOffset    = subOff;
-                    td.subrangeCount     = subCnt;
-                    td.maskTextureId     = maskTexId;
-                    td.auxElementCount   = auxElems;
-                    td.flags             = flags;
-                    td.simStepIndex      = tier.simStepIndex;
-                    td.gridDims          = glm::vec2(static_cast<float>(group.desc.gridDims.x),
-                                                     static_cast<float>(group.desc.gridDims.y));
-                    for (uint32_t k = 0u; k < MAX_DEFORM_PARAMS; ++k) {
-                        td.params[k] = pass.params[k];
-                    }
+            if (groupRanAnyPass) {
+                if (needAutoNormals && vCount <= normalAccumVertexCap_) {
+                    const uint32_t triCount = iCount / 3u;
 
-                    const uint32_t gpuIdx = tier.gpuTargetSlot * MAX_DEFORM_PASSES + pIdx;
-                    gpuTargets[gpuIdx] = td;
+                    recordMemoryBarrier2(cmd.vkCommandBuffer,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT);
 
-                    DeformPushConstants pc{};
-                    pc.targetId       = gpuIdx;
-                    pc.passIndex      = pIdx;
-                    pc.dispatchOffset = subOff;
-                    pc.dispatchCount  = subCnt;
-                    pc.time           = elapsedTime;
-                    pc.deltaTime      = std::clamp(deltaTime, 0.0001f, 0.05f);
-                    pc.frameIndex     = frameIndex;
-                    pc.flags          = flags;
+                    vkCmdFillBuffer(cmd.vkCommandBuffer,
+                        normalAccumBuffer_.getVkBuffer(frameIndex),
+                        0u,
+                        static_cast<VkDeviceSize>(vCount) * 3u * sizeof(int32_t),
+                        0u);
+
+                    recordMemoryBarrier2(cmd.vkCommandBuffer,
+                        VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+
+                    DeformPushConstants pcAccum{};
+                    pcAccum.targetId       = lastValidGpuIdx;
+                    pcAccum.passIndex      = 0u;
+                    pcAccum.dispatchOffset = 0u;
+                    pcAccum.dispatchCount  = triCount;
+                    pcAccum.time           = elapsedTime;
+                    pcAccum.deltaTime      = deltaTime;
+                    pcAccum.frameIndex     = frameIndex;
+                    pcAccum.flags          = 0u;
 
                     vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                        pipeIt->second.pipeline->getVkPipeline());
+                        normalsAccumPipe_.getVkPipeline());
                     vkCmdPushConstants(cmd.vkCommandBuffer, layout,
-                        VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pc);
-                    vkCmdDispatch(cmd.vkCommandBuffer, (subCnt + 63u) / 64u, 1u, 1u);
+                        VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pcAccum);
+                    vkCmdDispatch(cmd.vkCommandBuffer, (triCount + 63u) / 64u, 1u, 1u);
 
-                    tierRanAnyPass = true;
-                    lastValidGpuIdx = gpuIdx;
-                    if (pass.recomputeNormals || pipeIt->second.recomputeNormals) {
-                        needAutoNormals = true;
-                        normSubOffset   = (passCount == 1u) ? subOff : 0u;
-                        normSubCount    = (passCount == 1u) ? subCnt : vCount;
-                    }
+                    recordMemoryBarrier2(cmd.vkCommandBuffer,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+
+                    DeformPushConstants pcFin = pcAccum;
+                    pcFin.dispatchOffset = normSubOffset;
+                    pcFin.dispatchCount  = normSubCount;
+
+                    vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        normalsFinishPipe_.getVkPipeline());
+                    vkCmdPushConstants(cmd.vkCommandBuffer, layout,
+                        VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pcFin);
+                    vkCmdDispatch(cmd.vkCommandBuffer, (normSubCount + 63u) / 64u, 1u, 1u);
                 }
 
-                if (tierRanAnyPass) {
-                    if (needAutoNormals && vCount <= normalAccumVertexCap_) {
-                        const uint32_t triCount = iCount / 3u;
+                frameClasRequests_.push_back(DeformClasBuildRequest{
+                    .dstIndex               = group.isMeshInstance ? group.meshId : group.geoInfoId,
+                    .isMeshInstance         = group.isMeshInstance,
+                    .geometryInfoId         = group.geoInfoId,
+                    .deformedSourceVertAddr = outAddr
+                });
 
-                        // 1. Barrier after deformer writes AND any prior target's normalFinish read before clearing accum buffer
-                        recordMemoryBarrier2(cmd.vkCommandBuffer,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_2_CLEAR_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT);
-
-                        vkCmdFillBuffer(cmd.vkCommandBuffer,
-                            normalAccumBuffer_.getVkBuffer(frameIndex),
-                            0u,
-                            static_cast<VkDeviceSize>(vCount) * 3u * sizeof(int32_t),
-                            0u);
-
-                        recordMemoryBarrier2(cmd.vkCommandBuffer,
-                            VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-
-                        // 2. Triangle face-normal scatter pass
-                        DeformPushConstants pcAccum{};
-                        pcAccum.targetId       = lastValidGpuIdx;
-                        pcAccum.passIndex      = 0u;
-                        pcAccum.dispatchOffset = 0u;
-                        pcAccum.dispatchCount  = triCount;
-                        pcAccum.time           = elapsedTime;
-                        pcAccum.deltaTime      = deltaTime;
-                        pcAccum.frameIndex     = frameIndex;
-                        pcAccum.flags          = 0u;
-
-                        vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            normalsAccumPipe_.getVkPipeline());
-                        vkCmdPushConstants(cmd.vkCommandBuffer, layout,
-                            VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pcAccum);
-                        vkCmdDispatch(cmd.vkCommandBuffer, (triCount + 63u) / 64u, 1u, 1u);
-
-                        recordMemoryBarrier2(cmd.vkCommandBuffer,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
-                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-
-                        // 3. Per-vertex normalize & tangent Gram-Schmidt orthogonalization pass
-                        DeformPushConstants pcFin = pcAccum;
-                        pcFin.dispatchOffset = normSubOffset;
-                        pcFin.dispatchCount  = normSubCount;
-
-                        vkCmdBindPipeline(cmd.vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE,
-                            normalsFinishPipe_.getVkPipeline());
-                        vkCmdPushConstants(cmd.vkCommandBuffer, layout,
-                            VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DeformPushConstants), &pcFin);
-                        vkCmdDispatch(cmd.vkCommandBuffer, (normSubCount + 63u) / 64u, 1u, 1u);
-                    }
-
-                    const bool forceRebuild =
-                        (group.desc.rebuildInterval > 0u) &&
-                        (tier.simStepIndex > 0u) &&
-                        ((tier.simStepIndex % group.desc.rebuildInterval) == 0u);
-
-                    frameRefitRequests_.push_back(BlasRefitRequest{
-                        .infoId           = tier.frameGeoIds[frameIndex],
-                        .forceFullRebuild = forceRebuild
-                    });
-
-                    ++tier.simStepIndex;
-                    if (tier.graceFrames > 0u) --tier.graceFrames;
-                    ranDeformationThisFrame_ = true;
-                }
+                group.lastWrittenFrame = frameIndex;
+                ++group.simStepIndex;
+                if (group.graceFrames > 0u) --group.graceFrames;
+                ranDeformationThisFrame_ = true;
             }
         }
 
-        return frameRefitRequests_;
+        return frameClasRequests_;
     }
 
 } // namespace Lynn::Core

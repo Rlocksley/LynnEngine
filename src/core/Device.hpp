@@ -5,16 +5,13 @@
 namespace Lynn::Core {
 
     struct RayTracingProcs {
-        PFN_vkCreateAccelerationStructureKHR              vkCreateAccelerationStructureKHR{nullptr};
-        PFN_vkDestroyAccelerationStructureKHR             vkDestroyAccelerationStructureKHR{nullptr};
-        PFN_vkGetAccelerationStructureBuildSizesKHR       vkGetAccelerationStructureBuildSizesKHR{nullptr};
-        PFN_vkGetAccelerationStructureDeviceAddressKHR    vkGetAccelerationStructureDeviceAddressKHR{nullptr};
-        PFN_vkCmdBuildAccelerationStructuresKHR           vkCmdBuildAccelerationStructuresKHR{nullptr};
-        PFN_vkCmdCopyAccelerationStructureKHR             vkCmdCopyAccelerationStructureKHR{nullptr};
-        PFN_vkCmdWriteAccelerationStructuresPropertiesKHR vkCmdWriteAccelerationStructuresPropertiesKHR{nullptr};
-        PFN_vkCreateRayTracingPipelinesKHR                vkCreateRayTracingPipelinesKHR{nullptr};
-        PFN_vkGetRayTracingShaderGroupHandlesKHR          vkGetRayTracingShaderGroupHandlesKHR{nullptr};
-        PFN_vkCmdTraceRaysKHR                             vkCmdTraceRaysKHR{nullptr};
+        PFN_vkCreateRayTracingPipelinesKHR                      vkCreateRayTracingPipelinesKHR{nullptr};
+        PFN_vkGetRayTracingShaderGroupHandlesKHR                vkGetRayTracingShaderGroupHandlesKHR{nullptr};
+        PFN_vkCmdTraceRaysKHR                                   vkCmdTraceRaysKHR{nullptr};
+        PFN_vkGetClusterAccelerationStructureBuildSizesNV       vkGetClusterAccelerationStructureBuildSizesNV{nullptr};
+        PFN_vkCmdBuildClusterAccelerationStructureIndirectNV    vkCmdBuildClusterAccelerationStructureIndirectNV{nullptr};
+        PFN_vkGetPartitionedAccelerationStructuresBuildSizesNV  vkGetPartitionedAccelerationStructuresBuildSizesNV{nullptr};
+        PFN_vkCmdBuildPartitionedAccelerationStructuresNV       vkCmdBuildPartitionedAccelerationStructuresNV{nullptr};
     };
 
     inline VkDevice vkDevice{VK_NULL_HANDLE};

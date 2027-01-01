@@ -16,14 +16,13 @@
 #include "GeometryPackage.hpp"
 #include "MeshPackage.hpp"
 #include "RayTracingPipelinePackage.hpp"
-#include "AccelerationStructurePackage.hpp"
+#include "SkeletonPackage.hpp"
+#include "ClasPtlasPackage.hpp"
 #include "DeformPackage.hpp"
 
 namespace Lynn::Core {
 
     // Self-contained ray-traced GPU scene bound to one WorldRenderBridge.
-    // Structurally designed so a second RenderScene(LoadingPreset) can be attached later
-    // for LuEngine's 4-thread Dual-World (Game + Loading) architecture with zero refactoring.
     class RenderScene {
     public:
         RenderScene(const RenderSceneConfig& config, WorldRenderBridge& bridge);
@@ -32,19 +31,10 @@ namespace Lynn::Core {
         RenderScene(const RenderScene&) = delete;
         RenderScene& operator=(const RenderScene&) = delete;
 
-        // Safe point right after fence wait for frameIndex: destroys retired GPU objects from MAX_FRAMES_IN_FLIGHT ago.
         void flushDeletions(uint32_t frameIndex);
-
-        // Drains ECS Channel + TripleBuffers, updates BLAS compaction readbacks, rebuilds RT pipeline/SBT if dirty.
         void processEcsRequests(uint32_t frameIndex, uint32_t maxRequests = 65536u);
-
-        // Stages 1-5: Uploads, Compute Scatter, BLAS Build/Compaction, Compute TLAS Instance Build, TLAS Build.
-        // Reusable directly by a background Loading-mode transfer pass without tracing rays or presenting.
         void recordUploadsOnly(uint32_t frameIndex, const Command& cmd);
-
-        // Stages 1-7: Full frame including Stage 6 Ray Tracing + Stage 7 Dynamic Rendering ACES Tone-Mapping.
         void recordFullFrame(uint32_t frameIndex, const Command& cmd);
-
         void onSwapchainRecreated();
 
         uint64_t getCompletedBarrierToken() const {
@@ -53,20 +43,21 @@ namespace Lynn::Core {
 
         std::string getProfilerSummary() const;
         GpuProfiler::TimingsMs getGpuTimings() const { return profiler_.getTimings(); }
-        LodStats getLodStats() const { return packages_ ? packages_->accelStruct.getLodStats() : LodStats{}; }
+        LodStats getLodStats() const { return packages_ ? packages_->clasPtlas.getLodStats() : LodStats{}; }
 
     private:
         struct Packages {
-            PostProcessPackage           postProcess;
-            CameraPackage                camera;
-            TransformPackage             transforms;
-            LightPackage                 lights;
-            TexturePackage               textures;
-            GeometryPackage              geometries;
-            MeshPackage                  meshes;
-            RayTracingPipelinePackage    rtPipeline;
-            AccelerationStructurePackage accelStruct;
-            DeformPackage                deform;
+            PostProcessPackage        postProcess;
+            CameraPackage             camera;
+            TransformPackage          transforms;
+            LightPackage              lights;
+            TexturePackage            textures;
+            GeometryPackage           geometries;
+            MeshPackage               meshes;
+            RayTracingPipelinePackage rtPipeline;
+            SkeletonPackage           skeletons;
+            ClasPtlasPackage          clasPtlas;
+            DeformPackage             deform;
 
             explicit Packages(const RenderSceneConfig& cfg)
                 : postProcess(),
@@ -74,17 +65,21 @@ namespace Lynn::Core {
                   transforms(cfg.maxTransforms),
                   lights(cfg.maxLights),
                   textures(cfg.maxTextures),
-                  geometries(cfg.maxMeshVertices, cfg.maxMeshIndices, cfg.maxGeometryInfos),
+                  geometries(cfg.maxMeshVertices, cfg.maxMeshIndices, cfg.maxGeometryInfos,
+                             cfg.maxClusterNodes, cfg.maxSkeletonVertices),
                   meshes(cfg.maxMeshes),
                   rtPipeline(cfg.maxMeshPipelines, cfg.rayTracing),
-                  accelStruct(cfg.maxMeshes, cfg.maxGeometryInfos, cfg.blasScratchBudgetBytes,
-                              transforms, meshes, geometries, rtPipeline.getPipeInfoBuffer()),
+                  skeletons(cfg.maxMeshes),
+                  clasPtlas(cfg.maxMeshes, cfg.maxGeometryInfos, cfg.maxClusterNodes, cfg.blasScratchBudgetBytes,
+                            transforms, meshes, geometries, rtPipeline.getPipeInfoBuffer(),
+                            skeletons.getSkeletonMatrixBuffer()),
                   deform(cfg.maxDeformTargets, cfg.maxDeformVertices, camera, textures) {
+                skeletons.buildClasDescriptorSets(transforms, meshes, geometries, clasPtlas);
                 rtPipeline.buildDescriptorSet(
-                    accelStruct.getTlasArray(),
+                    clasPtlas.getPtlasAddresses(),
                     postProcess.getHdrImageView(),
                     camera, transforms, meshes, geometries, lights, textures,
-                    accelStruct.getMeshLodRuntimeBuffer());
+                    clasPtlas.getClasRingGlobalsBuffer());
             }
         };
 

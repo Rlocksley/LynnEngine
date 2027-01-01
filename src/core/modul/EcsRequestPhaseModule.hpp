@@ -21,9 +21,12 @@ namespace Lynn::Module {
             auto updateMeshTransform3D = world.entity("EcsUpdateMeshTransform3D")
                 .add(flecs::Phase)
                 .depends_on(requestMeshTransform3D);
-            auto requestObjects3D = world.entity("EcsRequestObjects3D")
+            auto requestSkeleton3D = world.entity("EcsRequestSkeleton3D")
                 .add(flecs::Phase)
                 .depends_on(updateMeshTransform3D);
+            auto requestObjects3D = world.entity("EcsRequestObjects3D")
+                .add(flecs::Phase)
+                .depends_on(requestSkeleton3D);
 
             world.entity("EcsRequestTransfer")
                 .add(flecs::Phase)

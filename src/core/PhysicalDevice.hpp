@@ -16,6 +16,9 @@ namespace Lynn::Core {
     inline VkPhysicalDeviceMemoryProperties vkPhysicalDeviceMemoryProperties{};
     inline VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipelineProps{};
     inline VkPhysicalDeviceAccelerationStructurePropertiesKHR accelStructProps{};
+    inline VkPhysicalDeviceClusterAccelerationStructurePropertiesNV clasProps{};
+    inline VkPhysicalDevicePartitionedAccelerationStructurePropertiesNV ptlasProps{};
+    inline VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV serProps{};
 
     inline bool supportsPipelineLibrary{false};
 
@@ -24,7 +27,12 @@ namespace Lynn::Core {
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
         VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
-        VK_KHR_RAY_QUERY_EXTENSION_NAME
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_MAINTENANCE_1_EXTENSION_NAME,
+        VK_KHR_RAY_TRACING_POSITION_FETCH_EXTENSION_NAME,
+        VK_NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
     };
 
     void pickPhysicalDevice();

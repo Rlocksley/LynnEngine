@@ -24,12 +24,14 @@ namespace {
         Core::VramStats vramAfterProcTexSoak{};
         Core::VramStats vramAfterLodSoak{};
         Core::VramStats vramAfterDeformSoak{};
+        Core::VramStats vramAfterSkeletonSoak{};
         Core::LodStats  peakLodStats{};
         uint32_t modelCyclesCompleted{0u};
         uint32_t pipeCyclesCompleted{0u};
         uint32_t procTexCyclesCompleted{0u};
         uint32_t lodCyclesCompleted{0u};
         uint32_t deformCyclesCompleted{0u};
+        uint32_t skeletonCyclesCompleted{0u};
         bool     instancingCompleted{false};
         bool     finished{false};
     };
@@ -65,6 +67,10 @@ struct SoakDriver {
         DeformRender,
         DeformUnregister,
         DeformFlush,
+        SkeletonRegister,
+        SkeletonRender,
+        SkeletonUnregister,
+        SkeletonFlush,
         Done
     };
 
@@ -81,6 +87,8 @@ struct SoakDriver {
         std::string activeDeformPipeWater{};
         std::string activeDeformPipeCloth{};
         flecs::entity activeDeformWaterGeo{};
+        std::string activeSkeletonName{};
+        std::string activeSkeletonPipeName{};
     };
 
     explicit SoakDriver(flecs::world& world) {
@@ -508,7 +516,7 @@ struct SoakDriver {
                             // Spawn 10 unique per-instance subrange-deformed Pole+Banners sharing ONE rest-pose mesh!
                             auto pb = Shape::Procedural::createPoleAndBanner(4.0f, 0.08f, 2.0f, 1.2f, 20u, 10u);
                             auto mBanner = Assets::registerMeshGeometry(
-                                ww, st.activeDeformBannerName, std::move(pb.mesh.vertices), std::move(pb.mesh.indices), false);
+                                ww, st.activeDeformBannerName, std::move(pb.mesh.vertices), std::move(pb.mesh.indices), true);
 
                             for (int i = 0; i < 10; ++i) {
                                 auto be = ww.entity(("SoakBanner_" + std::to_string(cyc) + "_" + std::to_string(i)).c_str())
@@ -590,6 +598,112 @@ struct SoakDriver {
                                 std::cout << "[Soak] Post-DeformSoak (" << st.cycle << " cycles) VRAM: allocs="
                                           << gReport.vramAfterDeformSoak.allocationCount
                                           << " bytes=" << gReport.vramAfterDeformSoak.allocationBytes << std::endl;
+                                st.cycle = 0u;
+                                st.phase = Phase::SkeletonRegister;
+                            }
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::SkeletonRegister: {
+                        const uint32_t cyc = st.cycle;
+                        DeferWorldAction(w, [&st, cyc](flecs::world& ww) {
+                            st.activeSkeletonPipeName = "SkeletonPipe::Soak_" + std::to_string(cyc);
+                            st.activeSkeletonName     = "SoakHero_" + std::to_string(cyc);
+
+                            auto skPipe = Assets::registerSkeletonPipe(ww, st.activeSkeletonPipeName);
+                            auto prefab = Assets::loadSkeletonModel(
+                                ww, st.activeSkeletonName, "asset/skeleton/Adventurer.gltf",
+                                "Skeleton::", st.activeSkeletonPipeName, 30.0f);
+                            // Also exercise loadSkeletonAnimations on the same rig!
+                            Assets::loadSkeletonAnimations(ww, st.activeSkeletonName, "asset/skeleton/King.gltf", 30.0f);
+
+                            const std::string graphName = "SoakSkelGraph_" + std::to_string(cyc);
+                            AnimationGraphBuilder(ww, graphName, st.activeSkeletonName)
+                                .clip("Idle", "Idle")
+                                .clip("Walk", "Walk")
+                                .clip("Run",  "Run")
+                                .blend1D("Locomotion", "speed", {{"Idle", 0.0f}, {"Walk", 0.5f}, {"Run", 1.0f}})
+                                .start("Locomotion")
+                                .build();
+
+                            const uint32_t wristR = Assets::skeletonNode(ww, st.activeSkeletonName, "Wrist.R");
+                            auto cubeGeo = ww.lookup("Mesh::Cube");
+
+                            // Spawn 120 animated unique-pose skeletons + 30 zero-skinning rigid bone attachments!
+                            for (int i = 0; i < 120; ++i) {
+                                const int row = i / 12;
+                                const int col = i % 12;
+                                auto anim = Component::AnimationStateMachine::create(ww, graphName);
+                                anim.setParam("speed", static_cast<float>(i % 3) * 0.45f);
+                                anim.runtime[anim.current].time = static_cast<float>(i) * 0.07f;
+
+                                auto e = ww.entity(("SoakSkel_" + std::to_string(cyc) + "_" + std::to_string(i)).c_str())
+                                    .is_a(prefab)
+                                    .set<Component::Transform>({
+                                        .position = {(static_cast<float>(col) - 5.5f) * 2.4f, -1.5f, -4.0f - static_cast<float>(row) * 2.8f}
+                                    })
+                                    .set<Component::AnimationStateMachine>(anim);
+
+                                if (i < 30) {
+                                    e.child()
+                                        .set<Component::SkeletonMesh>({
+                                            .mesh      = cubeGeo,
+                                            .pipeline  = skPipe,
+                                            .nodeIndex = wristR
+                                        })
+                                        .set<Component::Material>({
+                                            .albedo    = {1.0f, 0.85f, 0.25f, 1.0f},
+                                            .roughness = 0.2f,
+                                            .metallic  = 0.9f
+                                        });
+                                }
+                                st.spawned.push_back(e);
+                            }
+                        });
+                        st.phase = Phase::SkeletonRender;
+                        st.phaseTicks = 0u;
+                        break;
+                    }
+
+                    case Phase::SkeletonRender:
+                        if (st.phaseTicks >= 16u) {
+                            st.phase = Phase::SkeletonUnregister;
+                            st.phaseTicks = 0u;
+                        }
+                        break;
+
+                    case Phase::SkeletonUnregister:
+                        DeferWorldAction(w, [&st](flecs::world& ww) {
+                            for (auto e : st.spawned) {
+                                if (e.is_valid()) e.destruct();
+                            }
+                            st.spawned.clear();
+                            if (!st.activeSkeletonName.empty()) {
+                                Assets::unloadModel(ww, "Skeleton::" + st.activeSkeletonName);
+                                st.activeSkeletonName.clear();
+                            }
+                            if (!st.activeSkeletonPipeName.empty()) {
+                                Assets::unregisterSkeletonPipe(ww, st.activeSkeletonPipeName);
+                                st.activeSkeletonPipeName.clear();
+                            }
+                        });
+                        ++st.cycle;
+                        gReport.skeletonCyclesCompleted = st.cycle;
+                        st.phase = Phase::SkeletonFlush;
+                        st.phaseTicks = 0u;
+                        break;
+
+                    case Phase::SkeletonFlush:
+                        if (st.phaseTicks >= 10u) {
+                            if (st.cycle < 6u) {
+                                st.phase = Phase::SkeletonRegister;
+                            } else {
+                                if (st.phaseTicks < 25u) break;
+                                gReport.vramAfterSkeletonSoak = Core::getVramStats();
+                                std::cout << "[Soak] Post-SkeletonClasSoak (" << st.cycle << " cycles) VRAM: allocs="
+                                          << gReport.vramAfterSkeletonSoak.allocationCount
+                                          << " bytes=" << gReport.vramAfterSkeletonSoak.allocationBytes << std::endl;
                                 st.phase = Phase::Done;
                                 gReport.finished = true;
                                 Core::isRunning.store(false, std::memory_order_release);
@@ -655,6 +769,8 @@ int main(int argc, char** argv) {
                                     - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
     const int64_t allocDeltaDeform  = static_cast<int64_t>(gReport.vramAfterDeformSoak.allocationCount)
                                     - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
+    const int64_t allocDeltaSkel    = static_cast<int64_t>(gReport.vramAfterSkeletonSoak.allocationCount)
+                                    - static_cast<int64_t>(gReport.vramWarmup.allocationCount);
 
     std::cout << "=== Verification Summary ===" << std::endl;
     std::cout << "  Completed all soak phases : " << (gReport.finished ? "YES" : "NO") << std::endl;
@@ -664,6 +780,7 @@ int main(int argc, char** argv) {
     std::cout << "  ProcTex 8-slot+Sky cycles : " << gReport.procTexCyclesCompleted << std::endl;
     std::cout << "  4-Tier LOD chain cycles   : " << gReport.lodCyclesCompleted << std::endl;
     std::cout << "  GPU Deform + Refit cycles : " << gReport.deformCyclesCompleted << std::endl;
+    std::cout << "  Skeleton CLAS+PTLAS cycles: " << gReport.skeletonCyclesCompleted << std::endl;
     std::cout << "  Vulkan validation errors  : " << valErrors << std::endl;
     std::cout << "  Vulkan validation warnings: " << valWarnings << std::endl;
     std::cout << "  VMA alloc delta (models)  : " << allocDeltaModel << std::endl;
@@ -672,6 +789,7 @@ int main(int argc, char** argv) {
     std::cout << "  VMA alloc delta (ProcTex) : " << allocDeltaProcTex << std::endl;
     std::cout << "  VMA alloc delta (LOD)     : " << allocDeltaLod << std::endl;
     std::cout << "  VMA alloc delta (Deform)  : " << allocDeltaDeform << std::endl;
+    std::cout << "  VMA alloc delta (Skeleton): " << allocDeltaSkel << std::endl;
 
     const bool pass = gReport.finished
                    && gReport.modelCyclesCompleted >= 15u
@@ -680,6 +798,7 @@ int main(int argc, char** argv) {
                    && gReport.procTexCyclesCompleted >= 6u
                    && gReport.lodCyclesCompleted >= 6u
                    && gReport.deformCyclesCompleted >= 6u
+                   && gReport.skeletonCyclesCompleted >= 6u
                    && valErrors == 0u
                    && valWarnings == 0u
                    && std::abs(allocDeltaModel)   <= 2
@@ -687,7 +806,8 @@ int main(int argc, char** argv) {
                    && std::abs(allocDeltaInst)    <= 2
                    && std::abs(allocDeltaProcTex) <= 2
                    && std::abs(allocDeltaLod)     <= 2
-                   && std::abs(allocDeltaDeform)  <= 2;
+                   && std::abs(allocDeltaDeform)  <= 2
+                   && std::abs(allocDeltaSkel)    <= 2;
 
     std::cout << (pass ? ">>> ALL VERIFICATION GATES PASSED <<<" : ">>> VERIFICATION FAILED <<<") << std::endl;
     return pass ? 0 : 1;

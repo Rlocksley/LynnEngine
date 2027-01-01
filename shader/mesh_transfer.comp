@@ -28,16 +28,20 @@ struct Mesh {
     float    lodBias;          // offset 176
     float    cullScreenRadius; // offset 180
     float    shadowCullScale;  // offset 184
-    float    _lodPad;          // offset 188
-}; // 192 B (matches C++ Lynn::Core::Mesh)
+    uint     skeletonSlot;     // offset 188
+    uint     boneNodeIndex;    // offset 192
+    uint     ptlasPartition;   // offset 196
+    uint     _pad0;            // offset 200
+    uint     _pad1;            // offset 204
+}; // 208 B (matches C++ Lynn::Core::Mesh)
 
 struct MeshInstance {
     Mesh mesh;
-    uint meshId; // offset 192
+    uint meshId; // offset 208
     uint _pad0;
     uint _pad1;
     uint _pad2;
-}; // 208 B
+}; // 224 B
 
 layout(set = 0, binding = 0, scalar) readonly buffer InInstances {
     MeshInstance instances[];
