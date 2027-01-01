@@ -99,10 +99,18 @@ struct SkeletonShowcaseModule {
         auto colData    = Proc::createSteppedZiggurat(3u, 1.5f, 1.0f, 6.2f, 8u);
         auto mColumn    = Assets::registerMeshGeometry(world, "Mesh::PlazaColumn", std::move(colData.vertices), std::move(colData.indices));
 
-        // Rigid bone-attached props (ZERO skinning compute — multiplied directly by skeleton.node[nodeIndex] in PTLAS!)
-        auto bladeData  = Proc::createBeveledBox({0.032f, 0.34f, 0.055f}, 0.008f, 1u);
-        for (auto& v : bladeData.vertices) {
-            v.position.y += 0.17f; // grip at origin so blade extends cleanly out of Wrist.R
+        // Rigid bone-attached sculpted Royal Greatsword & Halo Crown (ZERO skinning compute!)
+        auto bladeData  = Proc::createRoyalGreatsword(0.78f);
+        {
+            const glm::mat4 handXf =
+                glm::translate(glm::mat4(1.0f), {0.0f, 0.10f, 0.0f}) *
+                glm::rotate(glm::mat4(1.0f), 1.5707963f, {0.0f, 0.0f, 1.0f});
+            const glm::mat3 rot(handXf);
+            for (auto& v : bladeData.vertices) {
+                v.position = glm::vec3(handXf * glm::vec4(v.position, 1.0f));
+                v.normal   = glm::normalize(rot * v.normal);
+                v.tangent  = glm::vec4(glm::normalize(rot * glm::vec3(v.tangent)), v.tangent.w);
+            }
         }
         auto mBlade     = Assets::registerMeshGeometry(world, "Mesh::AttachedRuneBlade", std::move(bladeData.vertices), std::move(bladeData.indices));
         auto crownData  = Proc::createBeveledTorus(0.16f, 0.028f, 24u, 12u, false);

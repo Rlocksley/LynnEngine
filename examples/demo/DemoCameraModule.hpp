@@ -30,6 +30,7 @@ namespace LynnDemo {
             initState.currentAct = initialPose.actIndex;
             initState.irisOpenFactor = DemoChoreography::evaluateIrisOpenFactor(
                 initState.mode, initState.clipTime, initState.worldTime);
+            initState.cameraPos = initialPose.position;
             world.set<CameraDirectorState>(initState);
 
             // Spawn the main demo camera entity
@@ -55,7 +56,7 @@ namespace LynnDemo {
                       << "  [L]         Toggle Seamless Loop (currently " << (opts.loopClip ? "ON" : "OFF") << ")\n"
                       << "  [1] - [6]   Jump Directly to Act 1..6\n"
                       << "  [T]         Toggle Analytical vs ProcTex FP16 HDR Sky Dome\n"
-                      << "  [V]         Cycle LOD Debug View (PBR -> Geometry LOD -> Ray-Cone Mip)\n"
+                      << "  [V]         Cycle 5 Debug Views (PBR -> DAG LOD -> Meshlets -> Mip -> Rate)\n"
                       << "  [ESC]       Exit\n"
                       << "======================================================================\n";
             if (opts.autoplay) {
@@ -196,6 +197,7 @@ namespace LynnDemo {
                     // Compute final camera pose and stream UpdateCamera to Renderer
                     if (dir.mode == CameraMode::FreeFly) {
                         flyCam.update(transform, input, dt, &Lynn::GetChannel(it.world()));
+                        dir.cameraPos = flyCam.position;
                         return;
                     }
 
@@ -236,11 +238,12 @@ namespace LynnDemo {
                         }
                     }
 
-                    // Keep FlyingCamera & Transform synchronized for instant F-key handoff
-                    flyCam.position  = outPos;
-                    flyCam.direction = outDir;
-                    flyCam.fov       = outFov;
+                    // Keep FlyingCamera & Transform synchronized for instant F-key handoff + character proximity awareness!
+                    flyCam.position    = outPos;
+                    flyCam.direction   = outDir;
+                    flyCam.fov         = outFov;
                     transform.position = outPos;
+                    dir.cameraPos      = outPos;
 
                     Lynn::GetChannel(it.world()).send(Lynn::EcsRequest::UpdateCamera{
                         Lynn::CameraData{

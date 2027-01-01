@@ -1519,4 +1519,529 @@ namespace Lynn::Shape::Procedural {
         return res;
     }
 
+    // =========================================================================
+    // Sculptural Primitives & Handcrafted Royal Weapons / Regalia
+    // =========================================================================
+
+    MeshData createLatheSurface(
+        const std::vector<glm::vec2>& profile,
+        uint32_t sides,
+        bool flatShaded) {
+        MeshData out;
+        sides = std::max(3u, sides);
+        if (profile.size() < 2u) return out;
+
+        // Compute total arc length for clean V coordinates
+        std::vector<float> vCoord(profile.size(), 0.0f);
+        float totalLen = 0.0f;
+        for (size_t i = 1u; i < profile.size(); ++i) {
+            totalLen += glm::length(profile[i] - profile[i - 1u]);
+            vCoord[i] = totalLen;
+        }
+        if (totalLen > 1e-6f) {
+            for (float& v : vCoord) v /= totalLen;
+        }
+
+        auto ringPt = [&](float r, float y, uint32_t s) -> glm::vec3 {
+            const float a = (TWO_PI * static_cast<float>(s % sides)) / static_cast<float>(sides);
+            return {std::cos(a) * r, y, std::sin(a) * r};
+        };
+
+        for (size_t i = 0u; i + 1u < profile.size(); ++i) {
+            const float r0 = std::max(profile[i].x, 0.0f);
+            const float y0 = profile[i].y;
+            const float r1 = std::max(profile[i + 1u].x, 0.0f);
+            const float y1 = profile[i + 1u].y;
+            const float dr = r1 - r0;
+            const float dy = y1 - y0;
+            if (dr * dr + dy * dy < 1e-12f) continue;
+
+            // Outward 2D normal in (r, y) assuming profile goes bottom -> top (dy >= 0 -> outward = (dy, -dr))
+            glm::vec2 n2(dy, -dr);
+            const float nLen = glm::length(n2);
+            n2 = (nLen > 1e-6f) ? (n2 / nLen) : glm::vec2(1.0f, 0.0f);
+
+            for (uint32_t s = 0u; s < sides; ++s) {
+                const float u0 = static_cast<float>(s) / static_cast<float>(sides);
+                const float u1 = static_cast<float>(s + 1u) / static_cast<float>(sides);
+                const float midAng = (TWO_PI * (static_cast<float>(s) + 0.5f)) / static_cast<float>(sides);
+                const glm::vec3 hint = safeNormalize({std::cos(midAng) * n2.x, n2.y, std::sin(midAng) * n2.x});
+
+                if (r0 < 1e-5f && r1 >= 1e-5f) {
+                    const glm::vec3 pPole(0.0f, y0, 0.0f);
+                    pushFlatTri(out, pPole, {0.5f * (u0 + u1), vCoord[i]},
+                        ringPt(r1, y1, s + 1u), {u1, vCoord[i + 1u]},
+                        ringPt(r1, y1, s),      {u0, vCoord[i + 1u]}, hint);
+                } else if (r1 < 1e-5f && r0 >= 1e-5f) {
+                    const glm::vec3 pPole(0.0f, y1, 0.0f);
+                    pushFlatTri(out,
+                        ringPt(r0, y0, s),      {u0, vCoord[i]},
+                        ringPt(r0, y0, s + 1u), {u1, vCoord[i]},
+                        pPole,                  {0.5f * (u0 + u1), vCoord[i + 1u]}, hint);
+                } else if (r0 >= 1e-5f && r1 >= 1e-5f) {
+                    pushFlatQuad(out,
+                        ringPt(r0, y0, s),      {u0, vCoord[i]},
+                        ringPt(r0, y0, s + 1u), {u1, vCoord[i]},
+                        ringPt(r1, y1, s + 1u), {u1, vCoord[i + 1u]},
+                        ringPt(r1, y1, s),      {u0, vCoord[i + 1u]}, hint);
+                }
+            }
+        }
+
+        // Optional smooth normal averaging across welded vertex positions for rounded turned hafts
+        if (!flatShaded && !out.vertices.empty()) {
+            MeshBuilder mb;
+            mb.append(out).recomputeSmoothNormals().recomputeTangents();
+            return mb.build();
+        }
+        computeMeshTangents(out.vertices, out.indices);
+        return out;
+    }
+
+    MeshData createLoftedRings(
+        const std::vector<std::vector<glm::vec3>>& rings,
+        bool closeCaps,
+        bool flatShaded) {
+        MeshData out;
+        if (rings.size() < 2u || rings.front().size() < 3u) return out;
+        const size_t nPts = rings.front().size();
+
+        auto ringCenter = [](const std::vector<glm::vec3>& r) -> glm::vec3 {
+            glm::vec3 c(0.0f);
+            for (const auto& p : r) c += p;
+            return c / static_cast<float>(r.size());
+        };
+
+        std::vector<glm::vec3> centers(rings.size());
+        for (size_t k = 0u; k < rings.size(); ++k) centers[k] = ringCenter(rings[k]);
+
+        for (size_t k = 0u; k + 1u < rings.size(); ++k) {
+            if (rings[k].size() != nPts || rings[k + 1u].size() != nPts) continue;
+            const float v0 = static_cast<float>(k) / static_cast<float>(rings.size() - 1u);
+            const float v1 = static_cast<float>(k + 1u) / static_cast<float>(rings.size() - 1u);
+            const glm::vec3 midC = 0.5f * (centers[k] + centers[k + 1u]);
+
+            for (size_t s = 0u; s < nPts; ++s) {
+                const size_t sn = (s + 1u) % nPts;
+                const float u0 = static_cast<float>(s) / static_cast<float>(nPts);
+                const float u1 = static_cast<float>(s + 1u) / static_cast<float>(nPts);
+                const glm::vec3& a0 = rings[k][s];
+                const glm::vec3& a1 = rings[k][sn];
+                const glm::vec3& b0 = rings[k + 1u][s];
+                const glm::vec3& b1 = rings[k + 1u][sn];
+
+                const glm::vec3 qMid = 0.25f * (a0 + a1 + b0 + b1);
+                const glm::vec3 hint = safeNormalize(qMid - midC, {0.0f, 0.0f, 1.0f});
+                pushFlatQuad(out, a0, {u0, v0}, a1, {u1, v0}, b1, {u1, v1}, b0, {u0, v1}, hint);
+            }
+        }
+
+        if (closeCaps) {
+            const glm::vec3 startDir = safeNormalize(centers[0] - centers[1], {0.0f, -1.0f, 0.0f});
+            const glm::vec3 endDir   = safeNormalize(centers.back() - centers[centers.size() - 2u], {0.0f, 1.0f, 0.0f});
+            pushFlatConvexPolygon(out, rings.front(), startDir, 2.0f);
+            pushFlatConvexPolygon(out, rings.back(),  endDir,   2.0f);
+        }
+
+        if (!flatShaded && !out.vertices.empty()) {
+            MeshBuilder mb;
+            mb.append(out).recomputeSmoothNormals().recomputeTangents();
+            return mb.build();
+        }
+        computeMeshTangents(out.vertices, out.indices);
+        return out;
+    }
+
+    MeshData createRoyalGreatsword(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colHilt(0.84f, 0.78f, 0.68f, 1.0f);
+        const glm::vec4 colGuard(1.00f, 0.94f, 0.80f, 1.0f);
+        const glm::vec4 colBlade(1.00f, 1.00f, 1.00f, 1.0f);
+
+        // 1. Turned ribbed leather/metal grip + pommel neck + collar (grip centered at y = 0!)
+        const std::vector<glm::vec2> gripProfile = {
+            {0.000f, -0.225f},
+            {0.032f, -0.195f},
+            {0.044f, -0.165f},
+            {0.030f, -0.135f},
+            {0.017f, -0.118f},
+            {0.022f, -0.095f},
+            {0.018f, -0.065f},
+            {0.023f, -0.032f},
+            {0.019f,  0.000f},
+            {0.024f,  0.035f},
+            {0.020f,  0.068f},
+            {0.028f,  0.095f},
+            {0.042f,  0.115f},
+            {0.000f,  0.125f}
+        };
+        mb.append(createLatheSurface(gripProfile, 10u, true), glm::mat4(1.0f), colHilt);
+
+        // Faceted octagonal pommel gem inset at base
+        mb.append(createOctahedron(0.046f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, -0.175f, 0.0f}) * glm::scale(glm::mat4(1.0f), {1.0f, 1.25f, 0.72f}),
+            colBlade);
+
+        // 2. Sculpted swept winged crossguard (arched double wings with upturned tips!)
+        auto buildCrossguardWing = [&](float sideSign) {
+            std::vector<std::vector<glm::vec3>> rings;
+            constexpr int kSteps = 6;
+            for (int i = 0; i <= kSteps; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(kSteps);
+                const float x = sideSign * (0.015f + u * 0.195f);
+                const float yArch = 0.118f + 0.048f * u * u + 0.016f * std::sin(u * PI);
+                const float halfH = glm::mix(0.030f, 0.010f, u) * (1.0f + 0.28f * std::sin(u * PI));
+                const float halfZ = glm::mix(0.034f, 0.009f, u);
+                rings.push_back({
+                    {x, yArch - halfH,  0.0f},
+                    {x, yArch,          halfZ},
+                    {x, yArch + halfH,  0.0f},
+                    {x, yArch,         -halfZ}
+                });
+            }
+            return createLoftedRings(rings, true, true);
+        };
+        mb.append(buildCrossguardWing(-1.0f), glm::mat4(1.0f), colGuard);
+        mb.append(buildCrossguardWing( 1.0f), glm::mat4(1.0f), colGuard);
+
+        // Central crossguard escutcheon jewel
+        mb.append(createOctahedron(0.048f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.128f, 0.0f}) * glm::scale(glm::mat4(1.0f), {0.95f, 1.30f, 0.85f}),
+            colBlade);
+
+        // 3. Authentic lofted double-edged 6-facet fuller greatsword blade (ricasso -> fuller -> tapered spear tip!)
+        auto makeBladeRing = [](float y, float halfW, float ridgeZ, float edgeW) -> std::vector<glm::vec3> {
+            return {
+                { halfW,  y,  0.0f},       // sharp right cutting edge
+                { edgeW,  y,  ridgeZ},     // front-right bevel ridge
+                {-edgeW,  y,  ridgeZ},     // front-left bevel ridge
+                {-halfW,  y,  0.0f},       // sharp left cutting edge
+                {-edgeW,  y, -ridgeZ},     // back-left bevel ridge
+                { edgeW,  y, -ridgeZ}      // back-right bevel ridge
+            };
+        };
+        std::vector<std::vector<glm::vec3>> bladeRings = {
+            makeBladeRing(0.125f, 0.056f, 0.022f, 0.024f), // ricasso base
+            makeBladeRing(0.240f, 0.068f, 0.024f, 0.026f), // flared waist
+            makeBladeRing(0.460f, 0.058f, 0.021f, 0.020f), // mid fuller
+            makeBladeRing(0.720f, 0.047f, 0.017f, 0.014f), // upper fuller
+            makeBladeRing(0.920f, 0.032f, 0.012f, 0.008f), // taper start
+            makeBladeRing(1.060f, 0.012f, 0.005f, 0.003f), // razor point approach
+            makeBladeRing(1.135f, 0.0015f,0.0015f,0.0005f) // sharp sword tip
+        };
+        mb.append(createLoftedRings(bladeRings, true, true), glm::mat4(1.0f), colBlade);
+
+        MeshData res = mb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
+    MeshData createSolarWarhammer(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colHaft(0.78f, 0.72f, 0.66f, 1.0f);
+        const glm::vec4 colHead(1.00f, 0.96f, 0.90f, 1.0f);
+        const glm::vec4 colSpike(1.00f, 1.00f, 1.00f, 1.0f);
+
+        // 1. Turned long war-maul haft with pommel spike, grip rings & flared head socket
+        const std::vector<glm::vec2> haftProfile = {
+            {0.000f, -0.320f},
+            {0.036f, -0.255f},
+            {0.024f, -0.215f},
+            {0.021f, -0.090f},
+            {0.028f, -0.075f},
+            {0.022f, -0.060f},
+            {0.022f,  0.065f},
+            {0.030f,  0.085f},
+            {0.023f,  0.105f},
+            {0.024f,  0.540f},
+            {0.038f,  0.585f},
+            {0.048f,  0.640f},
+            {0.048f,  0.800f},
+            {0.036f,  0.840f},
+            {0.024f,  0.900f},
+            {0.000f,  1.050f}  // sharp crowned top war-spike!
+        };
+        mb.append(createLatheSurface(haftProfile, 8u, true), glm::mat4(1.0f), colHaft);
+
+        // 2. Sculpted twin-faced octagonal forge-hammer head extending along -X and +X at y = 0.72
+        auto buildHammerSide = [&](float sideSign) {
+            auto octRing = [&](float x, float rY, float rZ) -> std::vector<glm::vec3> {
+                std::vector<glm::vec3> pts(8u);
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    const float a = (TWO_PI * (static_cast<float>(k) + 0.5f)) / 8.0f;
+                    pts[k] = {x, 0.72f + std::sin(a) * rY, std::cos(a) * rZ};
+                }
+                return pts;
+            };
+            std::vector<std::vector<glm::vec3>> rings = {
+                octRing(sideSign * 0.030f, 0.072f, 0.068f), // central socket collar
+                octRing(sideSign * 0.085f, 0.062f, 0.058f), // waisted neck
+                octRing(sideSign * 0.135f, 0.095f, 0.086f), // flared striking head rear bevel
+                octRing(sideSign * 0.215f, 0.108f, 0.096f), // full forge face width
+                octRing(sideSign * 0.245f, 0.088f, 0.078f), // chamfered anvil rim
+                octRing(sideSign * 0.258f, 0.058f, 0.052f)  // raised embossed striking boss
+            };
+            return createLoftedRings(rings, true, true);
+        };
+        mb.append(buildHammerSide(-1.0f), glm::mat4(1.0f), colHead);
+        mb.append(buildHammerSide( 1.0f), glm::mat4(1.0f), colHead);
+
+        // Central faceted ember/gemstone collar ornament flanking front & back of the hammer head
+        mb.append(createOctahedron(0.062f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.72f, 0.0f}) * glm::scale(glm::mat4(1.0f), {1.05f, 1.35f, 1.45f}),
+            colSpike);
+
+        // Four radial bevel ribs gripping the crown spike
+        mb.appendRadialArray(
+            createCrystalPrism(4u, 0.022f, 0.11f, 0.06f),
+            4u, 0.032f, PI * 0.25f, {0.0f, 1.0f, 0.0f}, true);
+        // Shift radial prongs? Wait - appendRadialArray places at y=0, so let's build a sub-builder and translate to y=0.81!
+        MeshData built = mb.build();
+        // Rebuild cleanly without the y=0 radial array (place crown collar properly at y=0.80)
+        MeshBuilder finalMb;
+        finalMb.append(createLatheSurface(haftProfile, 8u, true), glm::mat4(1.0f), colHaft);
+        finalMb.append(buildHammerSide(-1.0f), glm::mat4(1.0f), colHead);
+        finalMb.append(buildHammerSide( 1.0f), glm::mat4(1.0f), colHead);
+        finalMb.append(createOctahedron(0.066f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.72f, 0.0f}) * glm::scale(glm::mat4(1.0f), {1.15f, 1.40f, 1.45f}),
+            colSpike);
+        finalMb.append(createPolygonalRing(8u, 0.032f, 0.068f, 0.042f, 0.010f),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.835f, 0.0f}), colHead);
+
+        MeshData res = finalMb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
+    MeshData createGlacialBattleAxe(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colShaft(0.84f, 0.90f, 0.96f, 1.0f);
+        const glm::vec4 colBlade(1.00f, 1.00f, 1.00f, 1.0f);
+
+        // 1. Turned royal pole-axe haft with crystal pommel & dual collar rings
+        const std::vector<glm::vec2> haftProfile = {
+            {0.000f, -0.340f},
+            {0.034f, -0.275f},
+            {0.022f, -0.230f},
+            {0.021f,  0.075f},
+            {0.030f,  0.095f},
+            {0.022f,  0.115f},
+            {0.023f,  0.560f},
+            {0.036f,  0.605f},
+            {0.042f,  0.760f},
+            {0.034f,  0.835f},
+            {0.024f,  0.900f},
+            {0.000f,  1.100f} // sharp crystal spear finial!
+        };
+        mb.append(createLatheSurface(haftProfile, 8u, true), glm::mat4(1.0f), colShaft);
+
+        // 2. Mirror-symmetric swept crescent double battle-axe blades (lofted from socket -> wide bearded crescent edge!)
+        auto buildCrescentBlade = [&](float sideSign) {
+            std::vector<std::vector<glm::vec3>> rings;
+            constexpr int kSteps = 6;
+            for (int i = 0; i <= kSteps; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(kSteps);
+                const float x = sideSign * (0.028f + u * 0.275f);
+                // Dramatic flaring crescent profile: narrow strong cheek at socket, sweeping wide top & bearded lower horn!
+                const float yCenter = 0.720f - 0.025f * u;
+                const float topH    = 0.068f + 0.145f * std::pow(u, 1.25f) + 0.035f * std::sin(u * PI);
+                const float botH    = 0.068f + 0.185f * std::pow(u, 1.35f) + 0.040f * std::sin(u * PI);
+                const float thickZ  = glm::mix(0.032f, 0.0025f, std::pow(u, 0.85f));
+                const float midZ    = thickZ * 0.78f;
+
+                rings.push_back({
+                    {x, yCenter + topH,        0.0f},   // top horn tip
+                    {x, yCenter + topH * 0.48f, midZ},  // front upper bevel
+                    {x, yCenter,               thickZ}, // front spine
+                    {x, yCenter - botH * 0.48f, midZ},  // front lower bevel
+                    {x, yCenter - botH,        0.0f},   // bearded lower horn
+                    {x, yCenter - botH * 0.48f,-midZ},  // back lower bevel
+                    {x, yCenter,              -thickZ}, // back spine
+                    {x, yCenter + topH * 0.48f,-midZ}   // back upper bevel
+                });
+            }
+            return createLoftedRings(rings, true, true);
+        };
+        mb.append(buildCrescentBlade(-1.0f), glm::mat4(1.0f), colBlade);
+        mb.append(buildCrescentBlade( 1.0f), glm::mat4(1.0f), colBlade);
+
+        // Central sculpted frost-crystal medallion on the axe head
+        mb.append(createStellatedOctahedron(0.056f, 0.9f),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.72f, 0.0f}) * glm::scale(glm::mat4(1.0f), {0.9f, 1.15f, 1.15f}),
+            colBlade);
+
+        MeshData res = mb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
+    MeshData createAstralScepter(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colShaft(0.86f, 0.84f, 0.94f, 1.0f);
+        const glm::vec4 colCrown(1.00f, 0.94f, 0.82f, 1.0f);
+        const glm::vec4 colCore(1.00f, 1.00f, 1.00f, 1.0f);
+
+        // 1. Fluted royal scepter shaft + flared lotus chalice base at y = 0.68
+        const std::vector<glm::vec2> scepterProfile = {
+            {0.000f, -0.320f},
+            {0.032f, -0.260f},
+            {0.019f, -0.210f},
+            {0.020f,  0.075f},
+            {0.029f,  0.095f},
+            {0.021f,  0.115f},
+            {0.022f,  0.540f},
+            {0.036f,  0.585f},
+            {0.028f,  0.625f},
+            {0.064f,  0.680f},
+            {0.048f,  0.710f},
+            {0.000f,  0.725f}
+        };
+        mb.append(createLatheSurface(scepterProfile, 12u, true), glm::mat4(1.0f), colShaft);
+
+        // 2. Four gracefully curved crown prongs arching around the floating Merkaba crystal core!
+        for (int p = 0; p < 4; ++p) {
+            const float ang = (TWO_PI * static_cast<float>(p)) / 4.0f;
+            const float ca = std::cos(ang);
+            const float sa = std::sin(ang);
+            const glm::vec3 rad(ca, 0.0f, sa);
+            const glm::vec3 tan(-sa, 0.0f, ca);
+
+            std::vector<std::vector<glm::vec3>> rings;
+            constexpr int kSteps = 7;
+            for (int i = 0; i <= kSteps; ++i) {
+                const float u = static_cast<float>(i) / static_cast<float>(kSteps);
+                const float rCurve = 0.045f + 0.115f * std::sin(u * PI * 0.92f) - 0.025f * u;
+                const float yCurve = 0.675f + u * 0.340f;
+                const float w = glm::mix(0.016f, 0.005f, u);
+                const glm::vec3 c = rad * rCurve + glm::vec3(0.0f, yCurve, 0.0f);
+                rings.push_back({
+                    c + rad * w,
+                    c + tan * w,
+                    c - rad * w,
+                    c - tan * w
+                });
+            }
+            mb.append(createLoftedRings(rings, true, true), glm::mat4(1.0f), colCrown);
+        }
+
+        // 3. Beveled celestial astrolabe ring framing the Merkaba star core
+        mb.append(createBeveledTorus(0.148f, 0.014f, 28u, 6u, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.86f, 0.0f})
+            * glm::rotate(glm::mat4(1.0f), PI * 0.5f, {1.0f, 0.0f, 0.0f}),
+            colCrown);
+
+        // 4. Floating faceted Merkaba star-crystal core & crown spire finial!
+        mb.append(createStellatedOctahedron(0.095f, 1.0f),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.86f, 0.0f}), colCore);
+        mb.append(createCrystalPrism(6u, 0.020f, 0.09f, 0.08f),
+            glm::translate(glm::mat4(1.0f), {0.0f, 1.045f, 0.0f}), colCore);
+
+        MeshData res = mb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
+    MeshData createRoyalKiteShield(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colBody(0.92f, 0.94f, 1.00f, 1.0f);
+        const glm::vec4 colTrim(1.00f, 0.94f, 0.82f, 1.0f);
+
+        // 1. Curved heraldic heater/kite shield body lofted across 7 height slices (faces +Z outward!)
+        auto buildShieldSlab = [&](float wScale, float hScale, float zFrontBase, float zBackBase, float curveDepth) {
+            // 7 horizontal cross-sections from pointed bottom tip (y=-0.34) to arched top brow (y=+0.26)
+            struct Slice { float y; float halfW; };
+            const std::array<Slice, 7> slices = {{
+                {-0.350f, 0.012f},
+                {-0.250f, 0.095f},
+                {-0.120f, 0.168f},
+                { 0.020f, 0.215f},
+                { 0.145f, 0.228f},
+                { 0.235f, 0.195f},
+                { 0.275f, 0.045f}
+            }};
+            std::vector<std::vector<glm::vec3>> rings;
+            rings.reserve(slices.size());
+            for (const auto& sl : slices) {
+                const float y  = sl.y * hScale;
+                const float hw = sl.halfW * wScale;
+                const float midX = hw * 0.52f;
+                const float zEdgeF = zFrontBase;
+                const float zMidF  = zFrontBase + curveDepth * 0.72f;
+                const float zCtrF  = zFrontBase + curveDepth;
+                const float zEdgeB = zBackBase;
+                const float zCtrB  = zBackBase + curveDepth * 0.45f;
+                rings.push_back({
+                    {-hw,   y, zEdgeF},
+                    {-midX, y, zMidF},
+                    { 0.0f, y, zCtrF},
+                    { midX, y, zMidF},
+                    { hw,   y, zEdgeF},
+                    { midX, y, zCtrB},
+                    { 0.0f, y, zCtrB},
+                    {-midX, y, zCtrB}
+                });
+            }
+            return createLoftedRings(rings, true, true);
+        };
+
+        // Main outer beveled rim plate + raised inner heraldic face panel
+        mb.append(buildShieldSlab(1.00f, 1.00f, 0.020f, -0.026f, 0.068f), glm::mat4(1.0f), colTrim);
+        mb.append(buildShieldSlab(0.84f, 0.86f, 0.036f,  0.004f, 0.072f), glm::mat4(1.0f), colBody);
+
+        // Embossed heraldic vertical & horizontal cross ribs on the front face
+        mb.append(createBeveledBox({0.022f, 0.240f, 0.018f}, 0.006f, 1u),
+            glm::translate(glm::mat4(1.0f), {0.0f, -0.025f, 0.106f}), colTrim);
+        mb.append(createBeveledBox({0.145f, 0.022f, 0.018f}, 0.006f, 1u),
+            glm::translate(glm::mat4(1.0f), {0.0f,  0.065f, 0.098f}), colTrim);
+
+        // Faceted central diamond shield boss!
+        mb.append(createOctahedron(0.068f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.065f, 0.122f}) * glm::scale(glm::mat4(1.0f), {0.95f, 1.25f, 0.58f}),
+            colBody);
+
+        MeshData res = mb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
+    MeshData createRoyalOrb(float scale) {
+        MeshBuilder mb;
+        const glm::vec4 colMetal(1.00f, 0.94f, 0.80f, 1.0f);
+        const glm::vec4 colCore(1.00f, 1.00f, 1.00f, 1.0f);
+
+        // Faceted crystal orb core
+        mb.append(createIcosahedron(0.115f, 1u, true), glm::mat4(1.0f), colCore);
+
+        // Dual orthogonal beveled sovereign meridian bands
+        mb.append(createBeveledTorus(0.132f, 0.014f, 28u, 6u, true), glm::mat4(1.0f), colMetal);
+        mb.append(createBeveledTorus(0.132f, 0.014f, 28u, 6u, true),
+            glm::rotate(glm::mat4(1.0f), PI * 0.5f, {1.0f, 0.0f, 0.0f}), colMetal);
+        mb.append(createBeveledTorus(0.156f, 0.010f, 28u, 6u, true),
+            glm::rotate(glm::mat4(1.0f), 0.65f, {0.7f, 0.0f, 0.7f}), colMetal);
+
+        // Sculpted royal cross finial crowning the orb (Globus Cruciger!)
+        mb.append(createBeveledBox({0.014f, 0.075f, 0.014f}, 0.004f, 1u),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.200f, 0.0f}), colMetal);
+        mb.append(createBeveledBox({0.056f, 0.014f, 0.014f}, 0.004f, 1u),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.215f, 0.0f}), colMetal);
+        mb.append(createOctahedron(0.024f, true),
+            glm::translate(glm::mat4(1.0f), {0.0f, 0.145f, 0.0f}), colCore);
+
+        MeshData res = mb.build();
+        if (std::abs(scale - 1.0f) > 1e-4f) {
+            for (auto& v : res.vertices) v.position *= scale;
+        }
+        return res;
+    }
+
 } // namespace Lynn::Shape::Procedural

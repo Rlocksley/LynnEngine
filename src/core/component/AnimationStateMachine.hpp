@@ -139,19 +139,25 @@ namespace Lynn {
             }
             void setState(const std::string& name) { setState(findState(name)); }
 
-            void crossFade(Core::StateId state, float duration = 0.25f) {
+            void crossFade(Core::StateId state, float duration = 0.25f, bool resetTarget = true) {
                 LYNN_ASSERT(state < library().graph(graph).nodes.size(),
                     "AnimationStateMachine", "crossFade", "Invalid state id.");
                 if (state == current && target == Core::kNoState) return;
                 if (state == target) return;
-                if (target != Core::kNoState) current = target;
-                resetNode(state);
+                // Avoid hard-snapping when interrupted early in an active crossFade: keep the dominant pose!
+                if (target != Core::kNoState) {
+                    const float progress = (fadeDuration > 1e-6f) ? (fadeTime / fadeDuration) : 1.0f;
+                    if (progress >= 0.5f) {
+                        current = target;
+                    }
+                }
+                if (resetTarget) resetNode(state);
                 target       = state;
                 fadeTime     = 0.0f;
                 fadeDuration = std::max(duration, 0.0f);
             }
-            void crossFade(const std::string& name, float duration = 0.25f) {
-                crossFade(findState(name), duration);
+            void crossFade(const std::string& name, float duration = 0.25f, bool resetTarget = true) {
+                crossFade(findState(name), duration, resetTarget);
             }
 
             // ---- Queries ----
@@ -190,9 +196,17 @@ namespace Lynn {
                 }
                 s.top = mark;
 
-                if (const auto* layer = std::get_if<Core::LayerNode>(&g.nodes[current])) {
-                    if (runtime[current].finished && layer->onFinish != Core::kNoState) {
-                        setState(layer->onFinish, false);
+                if (target == Core::kNoState) {
+                    if (const auto* layer = std::get_if<Core::LayerNode>(&g.nodes[current])) {
+                        if (runtime[current].finished && layer->onFinish != Core::kNoState) {
+                            if (layer->onFinish == layer->base) {
+                                // Exact 0-delta handoff: evalLayer already ramped factor smoothly to 0.0 (100% base)!
+                                setState(layer->onFinish, false);
+                            } else {
+                                // Smooth crossFade instead of hard-snapping when onFinish differs from base!
+                                crossFade(layer->onFinish, std::max(layer->blendOut, 0.28f), false);
+                            }
+                        }
                     }
                 }
             }
@@ -289,13 +303,26 @@ namespace Lynn {
                     eval(node.top, top);
                     const Runtime& topRt = m.runtime[node.top];
 
-                    float factor = 1.0f;
-                    if (node.blendIn > 1e-6f && rt.time < node.blendIn) {
-                        factor = rt.time / node.blendIn;
+                    // Proportionally clamp blendIn + blendOut so short clips always peak smoothly without snapping!
+                    float bIn  = std::max(node.blendIn,  0.0f);
+                    float bOut = std::max(node.blendOut, 0.0f);
+                    if (topRt.oneShot && topRt.duration > 1e-4f && (bIn + bOut) > topRt.duration * 0.92f) {
+                        const float sc = (topRt.duration * 0.92f) / (bIn + bOut);
+                        bIn  *= sc;
+                        bOut *= sc;
                     }
-                    if (topRt.oneShot && node.blendOut > 1e-6f) {
+
+                    // Avoid double-blending blendIn when this layer is currently the target of an active crossFade
+                    float factor = 1.0f;
+                    if (m.target != id && bIn > 1e-6f && rt.time < bIn) {
+                        factor = rt.time / bIn;
+                    }
+                    if (topRt.oneShot && bOut > 1e-6f) {
                         const float remaining = oneShotRemaining(node.top);
-                        if (remaining < node.blendOut) factor = std::min(factor, remaining / node.blendOut);
+                        if (remaining < bOut) factor = std::min(factor, remaining / bOut);
+                    }
+                    if (topRt.oneShot && topRt.finished) {
+                        factor = 0.0f; // Guarantee exact 100% base match on the terminal frame!
                     }
                     factor = std::clamp(factor, 0.0f, 1.0f);
                     factor = factor * factor * (3.0f - 2.0f * factor);
@@ -321,7 +348,10 @@ namespace Lynn {
                     if (const auto* clip = std::get_if<Core::ClipNode>(&g.nodes[id])) {
                         const float dur = lib.clip(clip->clip).duration;
                         const float spd = std::max(std::abs(clip->speed * m.speed), 1e-4f);
-                        return (dur - m.runtime[id].time) / spd;
+                        return std::max(0.0f, (dur - m.runtime[id].time) / spd);
+                    }
+                    if (const auto* layer = std::get_if<Core::LayerNode>(&g.nodes[id])) {
+                        if (layer->top != Core::kNoState) return oneShotRemaining(layer->top);
                     }
                     return std::numeric_limits<float>::max();
                 }

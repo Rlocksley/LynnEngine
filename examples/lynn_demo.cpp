@@ -33,6 +33,8 @@ int main(int argc, char** argv) {
             opts.enableLod = false;
         } else if (arg == "--debug" && i + 1 < argc) {
             opts.lodDebugMode = static_cast<uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--characters" && i + 1 < argc) {
+            opts.characterCount = static_cast<uint32_t>(std::stoul(argv[++i]));
         } else if (arg == "--1080p") {
             width = 1920u;
             height = 1080u;
@@ -50,6 +52,8 @@ int main(int argc, char** argv) {
                       << "  --start-time <sec>   Start clip/world at timestamp in [0, 40]\n"
                       << "  --no-loop            Stop at end of Act 6 instead of seamless loop\n"
                       << "  --no-bloom           Disable 4-mip Compute Kawase HDR Bloom\n"
+                      << "  --characters <N>     Walking Elemental Kings & Wizards count (default 22, 0=off)\n"
+                      << "  --debug <0..4>       Live RT debug view (0=PBR, 1=DAG LOD, 2=Meshlets, 3=Mip, 4=Rate)\n"
                       << "  --1080p              Launch at 1920x1080 resolution\n"
                       << "  --width <W>          Custom window width\n"
                       << "  --height <H>         Custom window height\n"
@@ -60,16 +64,18 @@ int main(int argc, char** argv) {
 
     auto sceneCfg = Lynn::Core::RenderSceneConfig::GameDefault();
     sceneCfg.rayTracing = Lynn::RayTracingConfig{
-        .maxBounces            = 7u,
-        .samplesPerPixel       = 1u,
-        .exposure              = 1.04f,
-        .bloomIntensity        = opts.bloomEnabled ? 0.22f : 0.0f,
-        .bloomThreshold        = 1.28f,
-        .enableLod             = opts.enableLod,
-        .enableDistanceCulling = true,
-        .lodBias               = 0.0f,
-        .lodHysteresis         = 0.12f,
-        .lodDebugMode          = static_cast<Lynn::LodDebugMode>(std::min(opts.lodDebugMode, 4u))
+        .maxBounces                     = 7u,
+        .samplesPerPixel                = 1u,
+        .exposure                       = 1.04f,
+        .bloomIntensity                 = opts.bloomEnabled ? 0.22f : 0.0f,
+        .bloomThreshold                 = 1.28f,
+        .enableLod                      = opts.enableLod,
+        .enableDistanceCulling          = true,
+        .enableStaggeredSkeletonUpdates = false, // Full 1-frame silky animation updates for all 22 hero characters!
+        .lodBias                        = 0.0f,
+        .lodErrorPixels                 = 1.5f,
+        .lodHysteresis                  = 0.12f,
+        .lodDebugMode                   = static_cast<Lynn::LodDebugMode>(std::min(opts.lodDebugMode, 4u))
     };
 
     Lynn::App app("LynnEngine — The Astral Tesseract (Press SPACE for Flying Clip)", width, height, sceneCfg);

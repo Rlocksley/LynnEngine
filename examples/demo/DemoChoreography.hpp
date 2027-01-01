@@ -16,32 +16,32 @@ namespace LynnDemo {
     };
 
     struct CameraPose {
-        glm::vec3 position{0.0f, 3.2f, 57.5f};
+        glm::vec3 position{0.0f, 1.25f, 56.5f};
         glm::vec3 direction{0.0f, 0.0f, -1.0f};
         glm::vec3 up{0.0f, 1.0f, 0.0f};
-        float     fovRad{glm::radians(62.0f)};
+        float     fovRad{glm::radians(60.0f)};
         uint32_t  actIndex{1u};
     };
 
     struct DemoChoreography {
-        static constexpr float CLIP_DURATION = 40.0f;
+        static constexpr float CLIP_DURATION = 45.0f;
 
         static constexpr std::array<float, 6> ACT_START_TIMES = {
-            0.0f,   // Act 1: Mirror Causeway Reveal
-            6.5f,   // Act 2: Iris Portal Breach & Banked Dive
-            13.0f,  // Act 3: Astral Gyroscope & Refracting Tesseract Orbit
-            20.5f,  // Act 4: Filigree Shadow Lace & Crystal Pass
-            26.5f,  // Act 5: Double-Helix Crystal Spire Corkscrew Ascent
-            33.5f   // Act 6: Astral Eclipse Grand Panorama & Loop Return
+            0.0f,   // Act 1: Mirror-Skim Hero Portrait Weave (Causeway Hosts)
+            9.0f,   // Act 2: Gatekeeper Salute & 26-deg Corkscrew Iris Breach
+            15.0f,  // Act 3: Sanctuary Low-Angle Duelist Parallax & Conclave Tracking
+            24.5f,  // Act 4: Vertical Crane Rise Into the Refracting Merkaba Heart
+            31.0f,  // Act 5: Spire Ritualist Close Orbit & Banked Double-Helix Ascent
+            39.0f   // Act 6: Astral Eclipse God's-Eye Panorama & Mirror-Sea Loop Dive
         };
 
         static const char* actTitle(uint32_t act) {
             switch (act) {
-                case 1u: return "Act 1: Mirror Causeway Reveal";
-                case 2u: return "Act 2: Iris Portal Breach";
-                case 3u: return "Act 3: Astral Gyroscope & Tesseract";
-                case 4u: return "Act 4: Filigree Shadow Lace & Prisms";
-                case 5u: return "Act 5: Double-Helix Spire Ascent";
+                case 1u: return "Act 1: Mirror-Skim Hero Weave";
+                case 2u: return "Act 2: Gatekeeper Salute & Iris Breach";
+                case 3u: return "Act 3: Sanctuary Duelist Parallax";
+                case 4u: return "Act 4: Merkaba Crane Ascent";
+                case 5u: return "Act 5: Spire Ritualists & Barrel-Roll Helix";
                 case 6u: return "Act 6: Astral Eclipse Panorama";
                 default: return "Astral Tesseract";
             }
@@ -55,37 +55,48 @@ namespace LynnDemo {
             return 1u;
         }
 
-        // Collision-verified 17-keyframe closed loop through all 4 geometric-fantasy zones.
-        static const std::array<CameraKeyframe, 17>& keyframes() {
-            static const std::array<CameraKeyframe, 17> kFrames = {{
-                // Act 1: Mirror Causeway Reveal (0.0 - 6.5s)
-                { 0.0f, {  0.0f,  3.2f,  57.5f}, { 0.0f,  5.2f,  16.0f}, 62.0f,   0.0f},
-                { 3.2f, { -1.6f,  2.2f,  48.0f}, { 0.0f,  5.0f,  14.0f}, 64.0f,   6.0f},
-                { 6.5f, {  1.6f,  3.4f,  37.5f}, { 0.0f,  5.0f,  16.0f}, 68.0f, -10.0f},
+        // Creative, collision-verified 23-keyframe cinema showreel combining:
+        //   * Ultra-low 1.2m obsidian mirror skims with telephoto 50-deg hero portraits
+        //   * High-energy 82-deg FOV banked dive through the opening 12-blade Iris Portal
+        //   * Low-angle parallax arcs weaving around live dueling Kings & Wizards
+        //   * Vertical crane rise straight up into the counter-rotating Merkaba Gyroscope
+        //   * Close Spire Ritualist pass launching into a sweeping banked Double-Helix corkscrew!
+        static const std::array<CameraKeyframe, 23>& keyframes() {
+            static const std::array<CameraKeyframe, 23> kFrames = {{
+                // Act 1: Mirror-Skim Hero Portrait Weave (0.0 - 9.0s)
+                { 0.0f, {  0.0f,  1.25f, 56.5f}, {  0.0f,  2.10f, 24.0f}, 60.0f,   0.0f}, // Dramatic mirror-skim opening
+                { 2.3f, { -0.55f, 1.75f, 50.8f}, { -2.55f, 1.45f, 46.8f}, 50.0f,   7.5f}, // Intimate telephoto portrait: Astral Wizard!
+                { 4.7f, {  0.75f, 1.80f, 45.2f}, {  2.65f, 1.45f, 41.2f}, 52.0f, -12.5f}, // Whip-bank right: Solar Fire Wizard!
+                { 7.0f, { -0.80f, 1.90f, 38.6f}, { -1.60f, 1.65f, 33.8f}, 56.0f,  11.0f}, // Threading past Diamond King & Glacial Wizard!
 
-                // Act 2: Iris Portal Breach & Banked Dive (6.5 - 13.0s)
-                { 9.0f, {  0.4f,  4.6f,  29.5f}, { 0.0f,  5.6f,   4.0f}, 74.0f, -16.0f},
-                {10.6f, {  0.0f,  4.8f,  24.0f}, { 0.0f,  7.8f,   0.0f}, 78.0f,  24.0f},
-                {13.0f, { -6.5f,  5.8f,  15.0f}, { 0.0f,  8.2f,   0.0f}, 68.0f,  16.0f},
+                // Act 2: Gatekeeper Salute & Corkscrew Iris Breach (9.0 - 15.0s)
+                { 9.2f, {  0.25f, 2.85f, 31.8f}, {  0.0f,  4.40f, 18.0f}, 66.0f, -15.0f}, // Between saluting Fire & Ice Gatekeepers!
+                {11.4f, {  0.0f,  4.80f, 24.0f}, {  0.0f,  3.80f,  0.0f}, 82.0f,  26.0f}, // High-speed 26-deg banked Iris Portal breach!
+                {13.4f, { -4.6f,  2.20f, 14.2f}, { -9.5f,  1.80f,  4.5f}, 66.0f,  14.0f}, // Plunge down to Sanctuary mirror sea!
 
-                // Act 3: Astral Gyroscope & Refracting Tesseract Orbit (13.0 - 20.5s)
-                {15.5f, {-12.8f,  9.2f,   6.8f}, { 0.0f,  8.2f,   0.0f}, 58.0f,  10.0f},
-                {18.0f, { -9.2f, 11.8f,  -9.0f}, { 0.0f,  8.2f,   0.0f}, 56.0f,   8.0f},
-                {20.5f, {  7.8f,  9.8f, -10.2f}, { 0.0f,  8.2f,   0.0f}, 56.0f, -10.0f},
+                // Act 3: Sanctuary Low-Angle Duelist Parallax & Conclave Tracking (15.0 - 24.5s)
+                {15.8f, { -8.6f,  1.75f,  7.4f}, {-11.4f,  1.90f, -0.8f}, 54.0f,   8.0f}, // Low hero angle framing West Duelist Pair!
+                {18.3f, {-12.8f,  2.15f, -3.6f}, { -6.5f,  2.40f, -6.2f}, 56.0f,   6.0f}, // Sweeping parallax around West Duel + Merkaba behind!
+                {20.6f, { -4.8f,  1.85f,-11.8f}, {  4.8f,  2.10f, -9.2f}, 60.0f,  -8.0f}, // Skimming low past wandering Conclave Pilgrims
+                {22.8f, {  9.6f,  2.05f, -6.8f}, { 11.2f,  1.85f,  2.2f}, 54.0f, -11.0f}, // Close parallax pass around East Duelist Pair!
 
-                // Act 4: Filigree Shadow Lace & Crystal Pass (20.5 - 26.5s)
-                {23.2f, { 12.2f,  6.4f,  -2.2f}, { 0.0f,  8.2f, -14.0f}, 62.0f, -12.0f},
-                {26.5f, {  8.4f,  6.8f, -16.5f}, { 0.0f, 12.4f, -26.0f}, 68.0f,  14.0f},
+                // Act 4: Vertical Crane Rise Into the Refracting Merkaba Heart (24.5 - 31.0s)
+                {25.2f, { 12.6f,  5.60f,  3.2f}, {  0.0f,  7.80f,  0.0f}, 58.0f, -10.0f}, // Crane rise from Conclave into Gyroscope
+                {27.6f, {  8.8f, 10.60f, -8.8f}, {  0.0f,  7.40f,  0.0f}, 54.0f,  -6.0f}, // Peering through Merkaba crystal at heroes below!
+                {29.6f, {  4.2f,  4.80f,-15.8f}, {  0.0f,  2.20f,-25.5f}, 68.0f,  14.0f}, // Accelerating dive down the North Bridge!
 
-                // Act 5: Double-Helix Spire Corkscrew Ascent (26.5 - 33.5s)
-                {29.0f, {  7.8f, 13.8f, -24.5f}, { 0.0f, 16.0f, -26.0f}, 72.0f,  18.0f},
-                {31.2f, { -6.0f, 22.0f, -32.2f}, { 0.0f, 17.8f, -21.0f}, 74.0f,  14.0f},
-                {33.5f, {-10.2f, 28.5f, -20.5f}, { 0.0f, 11.0f,  -6.0f}, 68.0f, -10.0f},
+                // Act 5: Spire Ritualist Close Orbit & Banked Double-Helix Ascent (31.0 - 39.0s)
+                {31.8f, {  5.2f,  2.10f,-21.4f}, { -1.8f,  1.85f,-26.8f}, 54.0f,  12.0f}, // Low intimate pass past Spire Ritualists!
+                {33.6f, {  1.8f,  3.40f,-31.4f}, { -2.2f,  5.50f,-25.5f}, 62.0f,  18.0f}, // Wrapping behind Spire Ritualists + looking up Helix!
+                {35.5f, {  7.6f, 12.80f,-24.6f}, {  0.0f, 16.50f,-26.0f}, 72.0f,  34.0f}, // Dramatic 34-deg banked Double-Helix corkscrew!
+                {37.4f, { -6.4f, 22.80f,-31.8f}, {  0.0f, 17.50f,-20.0f}, 76.0f,  22.0f}, // Spiraling past upper crystal cores & halo rings
+                {39.0f, {-10.6f, 28.60f,-19.8f}, {  0.0f, 10.20f, -4.0f}, 68.0f, -10.0f}, // Apex crest above the cathedral!
 
-                // Act 6: Astral Eclipse Grand Panorama & Seamless Loop Return (33.5 - 40.0s)
-                {36.2f, { 17.2f, 17.8f,  21.5f}, { 0.0f, 12.4f, -12.0f}, 64.0f,  -6.0f},
-                {38.4f, { 10.8f, 11.5f,  47.0f}, { 0.0f,  5.6f,  10.0f}, 64.0f,  -4.0f},
-                {40.0f, {  0.0f,  3.2f,  57.5f}, { 0.0f,  5.2f,  16.0f}, 62.0f,   0.0f}
+                // Act 6: Astral Eclipse God's-Eye Panorama & Mirror-Sea Loop Dive (39.0 - 45.0s)
+                {41.2f, { 16.8f, 17.20f, 21.5f}, {  0.0f, 10.40f,-10.0f}, 64.0f,  -7.0f}, // Grand sweeping vista of all zones
+                {43.1f, {  9.2f,  7.40f, 47.5f}, {  0.0f,  2.80f, 20.0f}, 62.0f,  -5.0f}, // Graceful curving descent back over Causeway
+                {44.2f, {  2.8f,  2.40f, 54.8f}, {  0.0f,  2.20f, 24.0f}, 60.0f,  -2.0f}, // Settling smoothly onto obsidian mirror sea
+                {45.0f, {  0.0f,  1.25f, 56.5f}, {  0.0f,  2.10f, 24.0f}, 60.0f,   0.0f}  // Exact C1 loop closure!
             }};
             return kFrames;
         }
@@ -101,7 +112,6 @@ namespace LynnDemo {
             const float dt = std::max(t2 - t1, 1e-4f);
             const float u  = std::clamp((t - t1) / dt, 0.0f, 1.0f);
 
-            // Finite-difference Catmull-Rom tangents scaled to segment interval [0, 1]
             const T m1 = (p2 - p0) * (dt / std::max(t2 - t0, 1e-4f));
             const T m2 = (p3 - p1) * (dt / std::max(t3 - t1, 1e-4f));
 
@@ -119,7 +129,7 @@ namespace LynnDemo {
             if (t < 0.0f) t += CLIP_DURATION;
 
             const auto& kf = keyframes();
-            const size_t nSeg = kf.size() - 1u; // 16 segments (index 0..15)
+            const size_t nSeg = kf.size() - 1u;
 
             size_t seg = 0u;
             for (size_t i = 0u; i < nSeg; ++i) {
@@ -129,7 +139,6 @@ namespace LynnDemo {
                 }
             }
 
-            // Closed-loop neighbor indices with wrapped timestamps for seamless C1 continuity at t = 0 / 40s
             const size_t i1 = seg;
             const size_t i2 = seg + 1u;
             const size_t i0 = (seg == 0u) ? (nSeg - 1u) : (seg - 1u);
@@ -153,7 +162,6 @@ namespace LynnDemo {
             const float len = glm::length(dir);
             dir = (len > 1e-4f) ? (dir / len) : glm::vec3(0.0f, 0.0f, -1.0f);
 
-            // Apply cinematic camera roll (bank) around the forward direction vector
             const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
             glm::vec3 right = glm::cross(dir, worldUp);
             if (glm::dot(right, right) < 1e-6f) right = glm::vec3(1.0f, 0.0f, 0.0f);
@@ -173,10 +181,9 @@ namespace LynnDemo {
             };
         }
 
-        // Synchronized Iris Portal aperture curve: dramatic reveal & wide-open passage in Act 2!
+        // Synchronized Iris Portal aperture curve: dramatic reveal during Causeway weave, wide open before t=11.4s breach!
         static float evaluateIrisOpenFactor(CameraMode mode, float clipTime, float worldTime) {
             if (mode == CameraMode::FreeFly) {
-                // Smooth inviting breathing aperture when exploring freely
                 return 0.72f + 0.28f * (0.5f + 0.5f * std::sin(worldTime * 0.65f));
             }
             float t = std::fmod(clipTime, CLIP_DURATION);
@@ -187,24 +194,19 @@ namespace LynnDemo {
                 return u * u * (3.0f - 2.0f * u);
             };
 
-            // 0..5.2s: cracks open slightly (0.14 -> 0.42) so cyan glow peeks through
-            if (t < 5.2f) {
-                return glm::mix(0.14f, 0.42f, smooth(0.5f, 5.2f, t));
+            if (t < 6.4f) {
+                return glm::mix(0.14f, 0.45f, smooth(0.8f, 6.4f, t));
             }
-            // 5.2..9.0s: dramatic rapid opening to 1.0 well before camera passes at t = 10.6s
-            if (t < 9.0f) {
-                return glm::mix(0.42f, 1.0f, smooth(5.2f, 9.0f, t));
+            if (t < 9.8f) {
+                return glm::mix(0.45f, 1.0f, smooth(6.4f, 9.8f, t));
             }
-            // 9.0..15.5s: locked 100% wide open while flying through and banking into Sanctuary
-            if (t < 15.5f) {
+            if (t < 16.5f) {
                 return 1.0f;
             }
-            // 15.5..35.0s: graceful background mechanical cycle visible in reflections
-            if (t < 35.0f) {
-                return 0.52f + 0.48f * std::cos((t - 15.5f) * 0.36f);
+            if (t < 39.5f) {
+                return 0.52f + 0.48f * std::cos((t - 16.5f) * 0.30f);
             }
-            // 35.0..40.0s: smoothly closes back down to 0.14 for seamless Act 1 loop restart
-            return glm::mix(0.65f, 0.14f, smooth(35.0f, 40.0f, t));
+            return glm::mix(0.65f, 0.14f, smooth(39.5f, 45.0f, t));
         }
     };
 

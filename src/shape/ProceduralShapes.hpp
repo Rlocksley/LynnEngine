@@ -216,4 +216,39 @@ namespace Lynn::Shape::Procedural {
         uint32_t clothSegsX = 36u,
         uint32_t clothSegsY = 18u);
 
+    // =========================================================================
+    // Sculptural Primitives & Handcrafted Royal Weapons / Regalia
+    // (Grip centered at origin, weapon axis along +Y; shield outward normal +Z)
+    // =========================================================================
+
+    // Revolves an open (radius, y) profile around Y with exact polar caps when radius == 0.
+    MeshData createLatheSurface(
+        const std::vector<glm::vec2>& profile,
+        uint32_t sides = 16u,
+        bool flatShaded = false);
+
+    // Lofts an ordered sequence of equal-vertex-count closed 3D cross-section rings into a watertight mesh.
+    MeshData createLoftedRings(
+        const std::vector<std::vector<glm::vec3>>& rings,
+        bool closeCaps = true,
+        bool flatShaded = true);
+
+    // Sculpted winged-crossguard royal greatsword with diamond-section fuller blade & faceted pommel gem.
+    MeshData createRoyalGreatsword(float scale = 1.0f);
+
+    // Sculpted twin-faced chamfered forge warhammer with fluted haft, collar rings & top war-spike.
+    MeshData createSolarWarhammer(float scale = 1.0f);
+
+    // Sculpted double-bladed crescent battle-axe with lofted razor bevels & crystal spear finial.
+    MeshData createGlacialBattleAxe(float scale = 1.0f);
+
+    // Sculpted sovereign astral scepter with 4 arched prongs cradling a Merkaba star-crystal core.
+    MeshData createAstralScepter(float scale = 1.0f);
+
+    // Sculpted convex heraldic kite shield with beveled rim molding, raised boss & embossed cross ribs (+Z outward).
+    MeshData createRoyalKiteShield(float scale = 1.0f);
+
+    // Sculpted Globus Cruciger / Armillary royal orb with twin tilted rings, faceted crystal core & royal cross finial.
+    MeshData createRoyalOrb(float scale = 1.0f);
+
 } // namespace Lynn::Shape::Procedural

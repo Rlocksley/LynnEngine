@@ -45,6 +45,13 @@ for %%F in (
     demo_glass.rchit
     demo_iridescent.rchit
     demo_emissive_rune.rchit
+    demo_brilliant_diamond.rchit
+    demo_solar_fire.rchit
+    demo_glacial_ice.rchit
+    demo_astral_nebula.rchit
+    demo_particle_ember.rchit
+    demo_particle_crystal.rchit
+    demo_deform_wisp.comp
     deform_normals_accum.comp
     deform_normals_finish.comp
     deform_gerstner_water.comp

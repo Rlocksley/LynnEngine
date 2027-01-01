@@ -1,0 +1,49 @@
+#version 460
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "lynn_deform_common.glsl"
+
+// Shared-asset GPU compute deformer for living undulating Flame / Arcane Wisp particles!
+// Deforms ONE compact procedural wisp mesh once per frame; instanced across dozens of particle entities.
+// params[0]: vec4(swayAmp, twistTurns, waveSpeed, pulseAmp)
+// params[1]: vec4(spiralAmp, verticalFreq, reserved, reserved)
+void main() {
+    uint vIdx, localIdx;
+    if (!lynnDeformVertexIndex(vIdx, localIdx)) return;
+
+    DeformTarget t = uDeformTargets.targets[pc.targetId];
+    Vertex rest = lynnReadRestVertex(t, vIdx);
+
+    float swayAmp    = (t.params[0].x > 0.0001) ? t.params[0].x : 0.085;
+    float twistTurns = (abs(t.params[0].y) > 0.0001) ? t.params[0].y : 2.6;
+    float waveSpeed  = (t.params[0].z > 0.0001) ? t.params[0].z : 4.6;
+    float pulseAmp   = (t.params[0].w > 0.0001) ? t.params[0].w : 0.22;
+    float spiralAmp  = (t.params[1].x > 0.0001) ? t.params[1].x : 0.055;
+    float vFreq      = (t.params[1].y > 0.0001) ? t.params[1].y : 6.5;
+
+    // Normalized height h in [0, 1] along the slender flame/arcane wisp
+    float h = clamp(rest.texCoord.y, 0.0, 1.0);
+    float env = h * (0.35 + 0.65 * h); // root anchored gently, tip whips organically
+
+    float phase = h * vFreq - pc.time * waveSpeed;
+    float pulse = 1.0 + pulseAmp * sin(phase * 1.35 + h * 3.14159);
+
+    vec3 pos = rest.position;
+    // Organic breathing width along the wisp body
+    pos.xz *= pulse;
+
+    // Helical twist around Y axis
+    float twistAng = h * twistTurns + sin(pc.time * (waveSpeed * 0.45)) * 0.85 * h;
+    float ct = cos(twistAng);
+    float st = sin(twistAng);
+    pos.xz = mat2(ct, -st, st, ct) * pos.xz;
+
+    // Traveling flame-tongue lateral sway + secondary harmonic whip
+    pos.x += (sin(phase) * swayAmp + cos(phase * 1.7 + 1.1) * spiralAmp) * env;
+    pos.z += (cos(phase * 1.15 + 0.7) * swayAmp - sin(phase * 1.6) * spiralAmp) * env;
+    pos.y += sin(pc.time * waveSpeed * 0.8 + h * 2.5) * 0.025 * h;
+
+    Vertex outV = rest;
+    outV.position = pos;
+    lynnWriteOutVertex(t, vIdx, outV);
+}

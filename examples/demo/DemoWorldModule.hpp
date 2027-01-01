@@ -4,6 +4,9 @@
 #include <shape/ProceduralShapes.hpp>
 #include <proctex/ProcTex.hpp>
 #include <cmath>
+#include <functional>
+#include <iostream>
+#include <random>
 #include <string>
 
 namespace LynnDemo {
@@ -22,6 +25,135 @@ namespace LynnDemo {
             const std::string& name,
             Lynn::Shape::MeshLodChain&& chain) {
             return Lynn::Assets::registerMeshLodChain(world, name, std::move(chain), false);
+        }
+
+        // Rigidly transforms a sculpted MeshData (pure rotation + translation, det=+1) to align cleanly with a bone grip!
+        inline Lynn::Shape::MeshData transformSculptMesh(Lynn::Shape::MeshData mesh, const glm::mat4& xform) {
+            const glm::mat3 rot(xform);
+            for (auto& v : mesh.vertices) {
+                v.position = glm::vec3(xform * glm::vec4(v.position, 1.0f));
+                v.normal   = glm::normalize(rot * v.normal);
+                const glm::vec3 t = glm::normalize(rot * glm::vec3(v.tangent));
+                v.tangent  = glm::vec4(t, v.tangent.w);
+            }
+            return mesh;
+        }
+
+        // Generates a smooth tapered 6-sided flame/arcane wisp mesh (y in [0, height], uv.y = h in [0, 1])
+        // designed for shared-asset GPU compute deformation via DeformPipe::FlameWisp!
+        inline Lynn::Shape::MeshData createFlameWispMesh(float maxRadius = 0.068f, float height = 0.56f) {
+            constexpr uint32_t kRings = 9u;
+            constexpr uint32_t kSides = 6u;
+            constexpr float kTwoPi = 6.28318530718f;
+
+            Lynn::Shape::MeshData out{};
+            out.vertices.reserve((kRings + 1u) * kSides + 2u);
+            out.indices.reserve(kRings * kSides * 6u + kSides * 6u);
+
+            // Bottom pole at y = 0
+            Lynn::Vertex::Mesh bot{};
+            bot.position = {0.0f, 0.0f, 0.0f};
+            bot.normal   = {0.0f, -1.0f, 0.0f};
+            bot.tangent  = {1.0f, 0.0f, 0.0f, 1.0f};
+            bot.color    = {1.0f, 1.0f, 1.0f, 1.0f};
+            bot.texCoord = {0.5f, 0.0f};
+            const uint32_t botIdx = 0u;
+            out.vertices.push_back(bot);
+
+            for (uint32_t r = 1u; r < kRings; ++r) {
+                const float h = static_cast<float>(r) / static_cast<float>(kRings);
+                // Teardrop flame profile: swells quickly near base, tapers gracefully to sharp tongue tip
+                const float profile = std::sin(std::pow(h, 0.62f) * 3.14159265f);
+                const float rad = std::max(maxRadius * profile, 0.004f);
+                const float y = h * height;
+
+                for (uint32_t s = 0u; s < kSides; ++s) {
+                    const float a = (kTwoPi * static_cast<float>(s)) / static_cast<float>(kSides);
+                    const float ca = std::cos(a);
+                    const float sa = std::sin(a);
+                    Lynn::Vertex::Mesh v{};
+                    v.position = {ca * rad, y, sa * rad};
+                    v.normal   = glm::normalize(glm::vec3(ca, 0.15f, sa));
+                    v.tangent  = {-sa, 0.0f, ca, 1.0f};
+                    v.color    = {1.0f, 1.0f, 1.0f, 1.0f};
+                    v.texCoord = {static_cast<float>(s) / static_cast<float>(kSides), h};
+                    out.vertices.push_back(v);
+                }
+            }
+
+            // Top flame tip at y = height
+            Lynn::Vertex::Mesh top{};
+            top.position = {0.0f, height, 0.0f};
+            top.normal   = {0.0f, 1.0f, 0.0f};
+            top.tangent  = {1.0f, 0.0f, 0.0f, 1.0f};
+            top.color    = {1.0f, 1.0f, 1.0f, 1.0f};
+            top.texCoord = {0.5f, 1.0f};
+            const uint32_t topIdx = static_cast<uint32_t>(out.vertices.size());
+            out.vertices.push_back(top);
+
+            auto ringIdx = [&](uint32_t r, uint32_t s) -> uint32_t {
+                return 1u + (r - 1u) * kSides + (s % kSides);
+            };
+
+            // Bottom cap (outward CCW)
+            for (uint32_t s = 0u; s < kSides; ++s) {
+                out.indices.push_back(botIdx);
+                out.indices.push_back(ringIdx(1u, s));
+                out.indices.push_back(ringIdx(1u, s + 1u));
+            }
+            // Side quads
+            for (uint32_t r = 1u; r + 1u < kRings; ++r) {
+                for (uint32_t s = 0u; s < kSides; ++s) {
+                    const uint32_t i00 = ringIdx(r,      s);
+                    const uint32_t i10 = ringIdx(r,      s + 1u);
+                    const uint32_t i01 = ringIdx(r + 1u, s);
+                    const uint32_t i11 = ringIdx(r + 1u, s + 1u);
+                    out.indices.push_back(i00);
+                    out.indices.push_back(i01);
+                    out.indices.push_back(i10);
+                    out.indices.push_back(i10);
+                    out.indices.push_back(i01);
+                    out.indices.push_back(i11);
+                }
+            }
+            // Top cap (outward CCW)
+            for (uint32_t s = 0u; s < kSides; ++s) {
+                out.indices.push_back(ringIdx(kRings - 1u, s));
+                out.indices.push_back(topIdx);
+                out.indices.push_back(ringIdx(kRings - 1u, s + 1u));
+            }
+            return out;
+        }
+
+        // Clones a loaded Skeleton prefab with ZERO duplicate GPU geometry or animation VRAM,
+        // allowing each elemental variant to override per-submesh SkeletonMesh pipelines & Materials!
+        inline flecs::entity cloneThemedSkeletonPrefab(
+            flecs::world& world,
+            flecs::entity basePrefab,
+            const std::string& variantPrefabName,
+            const std::function<void(uint32_t, const std::string&, Lynn::Component::SkeletonMesh&, Lynn::Component::Material&)>& styleFn) {
+            Lynn::Assets::ScopedRootScope root(world);
+            flecs::entity variant = world.entity(variantPrefabName.c_str())
+                .add(flecs::Prefab)
+                .add<Lynn::Component::TransformGpu>()
+                .set<Lynn::Component::Skeleton>(basePrefab.get<Lynn::Component::Skeleton>());
+
+            uint32_t subIdx = 0u;
+            basePrefab.children([&](flecs::entity child) {
+                if (!child.has<Lynn::Component::SkeletonMesh>() || !child.has<Lynn::Component::Material>()) return;
+                Lynn::Component::SkeletonMesh sm  = child.get<Lynn::Component::SkeletonMesh>();
+                Lynn::Component::Material     mat = child.get<Lynn::Component::Material>();
+                const std::string cname = child.name().c_str();
+                styleFn(subIdx, cname, sm, mat);
+
+                const std::string dstName = variantPrefabName + "::Sub_" + std::to_string(subIdx);
+                world.entity(dstName.c_str())
+                    .child_of(variant)
+                    .set<Lynn::Component::SkeletonMesh>(sm)
+                    .set<Lynn::Component::Material>(mat);
+                ++subIdx;
+            });
+            return variant;
         }
     } // namespace Detail
 
@@ -82,16 +214,18 @@ namespace LynnDemo {
             const flecs::entity hdrSkyTex = astralSets[7].slot(MaterialTextureSlot::Emission);
             world.component<DemoSkyToggle>().add(flecs::Singleton);
             RayTracingConfig demoRtCfg{
-                .maxBounces            = 7u,
-                .samplesPerPixel       = 1u,
-                .exposure              = 1.04f,
-                .bloomIntensity        = opts.bloomEnabled ? 0.22f : 0.0f,
-                .bloomThreshold        = 1.28f,
-                .enableLod             = opts.enableLod,
-                .enableDistanceCulling = true,
-                .lodBias               = 0.0f,
-                .lodHysteresis         = 0.12f,
-                .lodDebugMode          = static_cast<LodDebugMode>(std::min(opts.lodDebugMode, 4u))
+                .maxBounces                     = 7u,
+                .samplesPerPixel                = 1u,
+                .exposure                       = 1.04f,
+                .bloomIntensity                 = opts.bloomEnabled ? 0.22f : 0.0f,
+                .bloomThreshold                 = 1.28f,
+                .enableLod                      = opts.enableLod,
+                .enableDistanceCulling          = true,
+                .enableStaggeredSkeletonUpdates = false,
+                .lodBias                        = 0.0f,
+                .lodErrorPixels                 = 1.5f,
+                .lodHysteresis                  = 0.12f,
+                .lodDebugMode                   = static_cast<LodDebugMode>(std::min(opts.lodDebugMode, 4u))
             };
             world.set<DemoSkyToggle>({.hdrSkyEntity = hdrSkyTex, .usingTexture = opts.useSkyTexture, .rtCfg = demoRtCfg});
             if (opts.useSkyTexture && hdrSkyTex.is_valid()) {
@@ -669,6 +803,810 @@ namespace LynnDemo {
                 .range       = 36.0f,
                 .castShadows = false
             });
+
+            // -----------------------------------------------------------------
+            // 8. Walking Elemental Sovereigns (Kings), Archmages (Wizards) &
+            //    Pure-ECS Particle Systems (Component::Mesh + Shared Deformer!)
+            // -----------------------------------------------------------------
+            if (opts.characterCount > 0u) {
+                // 8.1 Register 4 Spectacular Elemental SkeletonPipes + 2 Fast Particle MeshPipes + 1 Shared FlameWisp DeformPipe
+                auto pDiamond = Assets::registerSkeletonPipe(world, "SkeletonPipe::BrilliantDiamond", {
+                    .closestHitShader = "shader/demo_brilliant_diamond.rchit.spv",
+                    .twoSided         = true
+                });
+                auto pSolarFire = Assets::registerSkeletonPipe(world, "SkeletonPipe::SolarFire", {
+                    .closestHitShader = "shader/demo_solar_fire.rchit.spv"
+                });
+                auto pGlacialIce = Assets::registerSkeletonPipe(world, "SkeletonPipe::GlacialIce", {
+                    .closestHitShader = "shader/demo_glacial_ice.rchit.spv",
+                    .twoSided         = true
+                });
+                auto pAstralNebula = Assets::registerSkeletonPipe(world, "SkeletonPipe::AstralNebula", {
+                    .closestHitShader = "shader/demo_astral_nebula.rchit.spv"
+                });
+                auto pParticleEmber = Assets::registerMeshPipe(world, "MeshPipe::ParticleEmber", {
+                    .closestHitShader = "shader/demo_particle_ember.rchit.spv"
+                });
+                auto pParticleCrystal = Assets::registerMeshPipe(world, "MeshPipe::ParticleCrystal", {
+                    .closestHitShader = "shader/demo_particle_crystal.rchit.spv",
+                    .twoSided         = true
+                });
+                auto dpFlameWisp = Assets::registerDeformPipe(world, "DeformPipe::FlameWisp", {
+                    .computeShader    = "shader/demo_deform_wisp.comp.spv",
+                    .recomputeNormals = true
+                });
+
+                // 8.2 Register compact particle & rigid bone-prop procedural geometries
+                auto wispMesh = Detail::createFlameWispMesh(0.072f, 0.62f);
+                auto mFlameWisp = Assets::registerMeshGeometry(
+                    world, "Mesh::FlameWisp", std::move(wispMesh.vertices), std::move(wispMesh.indices), true);
+                {
+                    Component::DeformPass wispPass{};
+                    wispPass.pipe = dpFlameWisp;
+                    wispPass.params[0] = {0.095f, 2.8f, 4.8f, 0.24f};
+                    wispPass.params[1] = {0.060f, 6.8f, 0.0f, 0.0f};
+                    mFlameWisp.set<Component::Deformer>({
+                        .passes  = {wispPass},
+                        .enabled = true
+                    });
+                }
+
+                auto mSparkOcta   = Detail::registerProcMesh(world, "Mesh::SparkOcta",
+                    Proc::createOctahedron(1.0f, true));
+                auto mIceShard    = Detail::registerProcMesh(world, "Mesh::IceShard",
+                    Proc::createCrystalPrism(6u, 0.34f, 0.95f, 0.65f));
+                auto mDiamondMote = Detail::registerProcMesh(world, "Mesh::DiamondMote",
+                    Proc::createStellatedOctahedron(0.85f, 1.0f));
+
+                // Sculpted Royal Weapons & Off-Hand Regalia aligned precisely to King.gltf Wrist.R & Wrist.L bone frames!
+                // Wrist.R: +Y = down into palm, -X = straight forward out of closed fist -> rotate(+90 deg Z) + palm offset!
+                // Wrist.L: +Y = down along fingers, +Z = outward left normal -> rotate(180 deg Z) aligns shield/orb upright!
+                const glm::mat4 kingRightHandXf =
+                    glm::translate(glm::mat4(1.0f), {0.0f, 0.105f, 0.0f}) *
+                    glm::rotate(glm::mat4(1.0f), PI * 0.5f, {0.0f, 0.0f, 1.0f});
+                const glm::mat4 kingLeftShieldXf =
+                    glm::translate(glm::mat4(1.0f), {0.0f, 0.045f, 0.068f}) *
+                    glm::rotate(glm::mat4(1.0f), PI, {0.0f, 0.0f, 1.0f});
+                const glm::mat4 kingLeftOrbXf =
+                    glm::translate(glm::mat4(1.0f), {0.0f, 0.115f, 0.055f}) *
+                    glm::rotate(glm::mat4(1.0f), PI, {0.0f, 0.0f, 1.0f});
+
+                auto mKingGreatsword = Detail::registerProcMesh(world, "Mesh::KingRoyalGreatsword",
+                    Detail::transformSculptMesh(Proc::createRoyalGreatsword(0.88f), kingRightHandXf));
+                auto mKingWarhammer  = Detail::registerProcMesh(world, "Mesh::KingSolarWarhammer",
+                    Detail::transformSculptMesh(Proc::createSolarWarhammer(0.88f), kingRightHandXf));
+                auto mKingBattleAxe  = Detail::registerProcMesh(world, "Mesh::KingGlacialBattleAxe",
+                    Detail::transformSculptMesh(Proc::createGlacialBattleAxe(0.88f), kingRightHandXf));
+                auto mKingScepter    = Detail::registerProcMesh(world, "Mesh::KingAstralScepter",
+                    Detail::transformSculptMesh(Proc::createAstralScepter(0.90f), kingRightHandXf));
+                auto mKingKiteShield = Detail::registerProcMesh(world, "Mesh::KingRoyalKiteShield",
+                    Detail::transformSculptMesh(Proc::createRoyalKiteShield(0.92f), kingLeftShieldXf));
+                auto mKingRoyalOrb   = Detail::registerProcMesh(world, "Mesh::KingRoyalOrb",
+                    Detail::transformSculptMesh(Proc::createRoyalOrb(0.88f), kingLeftOrbXf));
+
+                // 8.3 Load King.gltf and Wizard.glb ONCE each (shared SkeletonAsset & Cluster-DAG VRAM!)
+                auto pfBaseKing = Assets::loadSkeletonModel(
+                    world, "DemoKing", "asset/skeleton/King.gltf", "DemoSkel::", "SkeletonPipe::BrilliantDiamond", 30.0f);
+                auto pfBaseWiz = Assets::loadSkeletonModel(
+                    world, "DemoWizard", "asset/skeleton/Wizard.glb", "DemoSkel::", "SkeletonPipe::AstralNebula", 30.0f);
+
+                // Build Ultra-Smooth Multi-Layer AnimationGraphs:
+                // Every layer uses base == "Locomotion" AND onFinish == "Locomotion" with generous blendIn/blendOut!
+                // Result: exact 0.000-degree pose continuity on BOTH entry and exit — ZERO end-of-clip jump!
+                auto& animLib = Core::GetAnimationLibrary(world);
+                animLib.createMaskFromNode("DemoKing::UpperBody",   "DemoKing",   "Torso");
+                animLib.createMaskFromNode("DemoKing::RightArm",    "DemoKing",   "Shoulder.R");
+                animLib.createMaskFromNode("DemoWizard::UpperBody", "DemoWizard", "Torso");
+                animLib.createMaskFromNode("DemoWizard::RightArm",  "DemoWizard", "Shoulder.R");
+
+                // 15-state King graph (<= MAX_ANIMATION_STATES=16)
+                AnimationGraphBuilder(world, "DemoKingGraph", "DemoKing")
+                    .blend1D("Locomotion", "speed", {{"Idle_Sword", 0.0f}, {"Walk", 0.48f}, {"Run", 1.0f}})
+                    .clip("Clip_Slash",    "Sword_Slash", false)
+                    .clip("Clip_Wave",     "Wave",        false)
+                    .clip("Clip_Interact", "Interact",    false)
+                    .clip("Clip_Kick",     "Kick_Right",  false)
+                    .clip("Clip_Punch",    "Punch_Right", false)
+                    .clip("Clip_Roll",     "Roll",        false)
+                    .layer("WalkSlash",    "Clip_Slash",    "Locomotion", "DemoKing::UpperBody", 0.20f, 0.26f, "Locomotion")
+                    .layer("WalkWave",     "Clip_Wave",     "Locomotion", "DemoKing::RightArm",  0.22f, 0.28f, "Locomotion")
+                    .layer("HeroSalute",   "Clip_Wave",     "Locomotion", "",                    0.26f, 0.36f, "Locomotion")
+                    .layer("HeroSlash",    "Clip_Slash",    "Locomotion", "",                    0.22f, 0.32f, "Locomotion")
+                    .layer("HeroInteract", "Clip_Interact", "Locomotion", "",                    0.24f, 0.32f, "Locomotion")
+                    .layer("HeroKick",     "Clip_Kick",     "Locomotion", "",                    0.20f, 0.30f, "Locomotion")
+                    .layer("HeroPunch",    "Clip_Punch",    "Locomotion", "",                    0.18f, 0.28f, "Locomotion")
+                    .layer("HeroRoll",     "Clip_Roll",     "Locomotion", "",                    0.20f, 0.32f, "Locomotion")
+                    .start("Locomotion")
+                    .build();
+
+                // 15-state Wizard graph (<= MAX_ANIMATION_STATES=16)
+                AnimationGraphBuilder(world, "DemoWizardGraph", "DemoWizard")
+                    .blend1D("Locomotion", "speed", {{"Idle_Weapon", 0.0f}, {"Walk", 0.48f}, {"Run_Weapon", 1.0f}})
+                    .clip("Clip_Spell1",   "Spell1",       false)
+                    .clip("Clip_Spell2",   "Spell2",       false)
+                    .clip("Clip_StaffAtk", "Staff_Attack", false)
+                    .clip("Clip_PickUp",   "PickUp",       false)
+                    .clip("Clip_Punch",    "Punch",        false)
+                    .clip("Clip_Roll",     "Roll",         false)
+                    .layer("WalkSpell1",   "Clip_Spell1",   "Locomotion", "DemoWizard::UpperBody", 0.22f, 0.28f, "Locomotion")
+                    .layer("WalkStaff",    "Clip_StaffAtk", "Locomotion", "DemoWizard::RightArm",  0.18f, 0.24f, "Locomotion")
+                    .layer("HeroSpell2",   "Clip_Spell2",   "Locomotion", "",                      0.26f, 0.36f, "Locomotion")
+                    .layer("HeroSpell1",   "Clip_Spell1",   "Locomotion", "",                      0.24f, 0.34f, "Locomotion")
+                    .layer("HeroStaff",    "Clip_StaffAtk", "Locomotion", "",                      0.18f, 0.28f, "Locomotion")
+                    .layer("HeroPickUp",   "Clip_PickUp",   "Locomotion", "",                      0.24f, 0.32f, "Locomotion")
+                    .layer("HeroPunch",    "Clip_Punch",    "Locomotion", "",                      0.18f, 0.26f, "Locomotion")
+                    .layer("HeroRoll",     "Clip_Roll",     "Locomotion", "",                      0.20f, 0.30f, "Locomotion")
+                    .start("Locomotion")
+                    .build();
+
+                const uint32_t kingWristR = Assets::skeletonNode(world, "DemoKing",   "Wrist.R");
+                const uint32_t kingWristL = Assets::skeletonNode(world, "DemoKing",   "Wrist.L");
+                const uint32_t wizFace    = Assets::skeletonNode(world, "DemoWizard", "Face");
+                const uint32_t wizStaff   = Assets::skeletonNode(world, "DemoWizard", "Wizard_Staff");
+                const uint32_t wizPadL    = Assets::skeletonNode(world, "DemoWizard", "ShoulderPad.L");
+                const uint32_t wizPadR    = Assets::skeletonNode(world, "DemoWizard", "ShoulderPad.R");
+                const uint32_t wizPouch   = Assets::skeletonNode(world, "DemoWizard", "Pouch");
+
+                // 8.4 Curated Elemental Materials for each Theme
+                Component::Material matWhiteDiamond{};
+                matWhiteDiamond.albedo       = {0.94f, 0.98f, 1.00f, 1.0f};
+                matWhiteDiamond.roughness    = 0.03f;
+                matWhiteDiamond.metallic     = 0.0f;
+                matWhiteDiamond.ior          = 2.417f;
+                matWhiteDiamond.reflectivity = 0.98f;
+
+                Component::Material matSapphireDiamond = matWhiteDiamond;
+                matSapphireDiamond.albedo = {0.52f, 0.84f, 1.00f, 1.0f};
+                matSapphireDiamond.ior    = 2.38f;
+
+                Component::Material matMagmaArmor{};
+                matMagmaArmor.albedo       = {1.00f, 0.72f, 0.32f, 1.0f};
+                matMagmaArmor.roughness    = 0.18f;
+                matMagmaArmor.metallic     = 0.85f; // >= 0.45 selects Molten Obsidian Armor mode in demo_solar_fire.rchit!
+                matMagmaArmor.reflectivity = 0.75f;
+
+                Component::Material matInfernoRobe{};
+                matInfernoRobe.albedo       = {1.00f, 0.82f, 0.45f, 1.0f};
+                matInfernoRobe.roughness    = 0.35f;
+                matInfernoRobe.metallic     = 0.12f; // < 0.45 selects Living Inferno Flame Robe mode!
+                matInfernoRobe.reflectivity = 0.25f;
+
+                Component::Material matGlacialIce{};
+                matGlacialIce.albedo       = {0.62f, 0.94f, 1.00f, 1.0f};
+                matGlacialIce.roughness    = 0.07f;
+                matGlacialIce.metallic     = 0.0f;
+                matGlacialIce.ior          = 1.31f;
+                matGlacialIce.reflectivity = 0.92f;
+
+                Component::Material matDeepIce = matGlacialIce;
+                matDeepIce.albedo = {0.38f, 0.80f, 1.00f, 1.0f};
+
+                Component::Material matAstralCloak{};
+                matAstralCloak.albedo       = {0.32f, 0.65f, 1.00f, 1.0f};
+                matAstralCloak.roughness    = 0.22f;
+                matAstralCloak.metallic     = 0.45f;
+                matAstralCloak.reflectivity = 0.72f;
+
+                Component::Material matFireRune = matGoldRune;
+                matFireRune.albedo   = {1.00f, 0.46f, 0.12f, 1.0f};
+                matFireRune.emission = {3.80f, 1.25f, 0.18f, 1.0f};
+
+                Component::Material matIceRune = matCyanRune;
+                matIceRune.albedo   = {0.45f, 0.95f, 1.00f, 1.0f};
+                matIceRune.emission = {0.42f, 2.35f, 3.10f, 1.0f};
+
+                Component::Material matDiamondRune{};
+                matDiamondRune.albedo   = {0.96f, 0.98f, 1.00f, 1.0f};
+                matDiamondRune.emission = {2.55f, 2.75f, 3.20f, 1.0f};
+
+                // Particle HDR & crystal materials
+                Component::Material matEmberFire{};
+                matEmberFire.albedo   = {1.00f, 0.55f, 0.10f, 1.0f};
+                matEmberFire.emission = {4.60f, 1.55f, 0.22f, 1.0f};
+
+                Component::Material matEmberGold{};
+                matEmberGold.albedo   = {1.00f, 0.85f, 0.35f, 1.0f};
+                matEmberGold.emission = {3.80f, 2.65f, 0.65f, 1.0f};
+
+                Component::Material matEmberFrost{};
+                matEmberFrost.albedo   = {0.42f, 0.95f, 1.00f, 1.0f};
+                matEmberFrost.emission = {0.55f, 2.85f, 3.90f, 1.0f};
+
+                Component::Material matEmberAstralCyan{};
+                matEmberAstralCyan.albedo   = {0.20f, 0.92f, 1.00f, 1.0f};
+                matEmberAstralCyan.emission = {0.35f, 2.95f, 4.10f, 1.0f};
+
+                Component::Material matEmberAstralMag{};
+                matEmberAstralMag.albedo   = {1.00f, 0.32f, 0.88f, 1.0f};
+                matEmberAstralMag.emission = {3.40f, 0.55f, 3.60f, 1.0f};
+
+                Component::Material matShardIce{};
+                matShardIce.albedo   = {0.58f, 0.94f, 1.00f, 1.0f};
+                matShardIce.emission = {0.14f, 0.45f, 0.72f, 1.0f};
+                matShardIce.ior      = 1.31f;
+
+                Component::Material matShardDiamond{};
+                matShardDiamond.albedo   = {0.95f, 0.98f, 1.00f, 1.0f};
+                matShardDiamond.emission = {0.28f, 0.32f, 0.40f, 1.0f};
+                matShardDiamond.ior      = 2.42f;
+
+                // 8.5 Create 4 Themed Wizard Prefabs & 4 Themed King Prefabs (ZERO duplicate VRAM!)
+                auto makeWizardVariant = [&](const std::string& name, ElementalTheme theme) -> flecs::entity {
+                    return Detail::cloneThemedSkeletonPrefab(world, pfBaseWiz, name,
+                        [&](uint32_t, const std::string&, Component::SkeletonMesh& sm, Component::Material& mat) {
+                            // Clear untextured default indices so custom RT shaders drive every surface cleanly
+                            mat = Component::Material{};
+                            if (sm.nodeIndex == UINT32_MAX) {
+                                // Main hooded wizard robe (skinned!)
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = matWhiteDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pSolarFire; sm.twoSided = false; mat = matInfernoRobe; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matGlacialIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pAstralNebula; sm.twoSided = false; mat = matAstralCloak; break;
+                                }
+                            } else if (sm.nodeIndex == wizFace) {
+                                // Sculpted elemental visage (crisp form + specular/optical shading without flat bloom washout!)
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = matSapphireDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pSolarFire; mat = matMagmaArmor; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matDeepIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pIridescent; mat = matIridescent; break;
+                                }
+                            } else if (sm.nodeIndex == wizStaff) {
+                                // Elemental Power Staff!
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = matSapphireDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pEmissive; mat = matFireRune; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matDeepIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pEmissive; mat = matMagentaRune; break;
+                                }
+                            } else if (sm.nodeIndex == wizPadL || sm.nodeIndex == wizPadR) {
+                                // Pauldrons in high-contrast iridescent / diamond / gold trim
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond: sm.pipeline = pIridescent; mat = matIridescent;   break;
+                                    case ElementalTheme::SolarFire:        sm.pipeline = pMetal;      mat = matAntiqueGold;  break;
+                                    case ElementalTheme::GlacialIce:       sm.pipeline = pDiamond; sm.twoSided = true; mat = matSapphireDiamond; break;
+                                    case ElementalTheme::AstralNebula:     sm.pipeline = pIridescent; mat = matIridescent;   break;
+                                }
+                            } else if (sm.nodeIndex == wizPouch) {
+                                sm.pipeline = pMetal;
+                                mat = matAntiqueGold;
+                            } else {
+                                sm.pipeline = pIridescent;
+                                mat = matIridescent;
+                            }
+                        });
+                };
+
+                auto makeKingVariant = [&](const std::string& name, ElementalTheme theme) -> flecs::entity {
+                    return Detail::cloneThemedSkeletonPrefab(world, pfBaseKing, name,
+                        [&](uint32_t, const std::string&, Component::SkeletonMesh& sm, Component::Material& mat) {
+                            // Identify King submesh role by its parsed glTF baseColor
+                            const glm::vec3 c = glm::vec3(mat.albedo);
+                            const bool isCrownGold = (c.r > 0.22f && c.g > 0.13f && c.b < 0.07f);
+                            const bool isRoyalBlue = (c.b > c.r && c.b > c.g && c.b > 0.07f);
+                            const bool isSkin      = (c.r > 0.50f && c.g > 0.34f && c.b > 0.18f && c.r > c.b * 1.8f);
+                            const bool isHairWhite = (c.r > 0.45f && c.g > 0.45f && c.b > 0.45f);
+                            const bool isEye       = (c.r < 0.05f && c.g < 0.03f && c.b < 0.02f);
+
+                            if (isCrownGold) {
+                                // Every King wears a blazing royal crown matching their element!
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = matWhiteDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pEmissive; mat = matFireRune; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pEmissive; mat = matIceRune; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pMetal; mat = matAntiqueGold; break;
+                                }
+                            } else if (isEye) {
+                                sm.pipeline = pEmissive;
+                                mat = (theme == ElementalTheme::SolarFire) ? matFireRune : matCyanRune;
+                            } else if (isRoyalBlue) {
+                                // Royal mantle/tunic in high-contrast optical or cosmic shader!
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pGlass; sm.twoSided = true; mat = matSapphireGlass; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pSolarFire; mat = matInfernoRobe; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matDeepIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pAstralNebula; mat = matAstralCloak; break;
+                                }
+                            } else if (isSkin || isHairWhite) {
+                                // Elemental Sovereign visage (diamond statue / glacial frost / molten ember / obsidian-gold)
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = isHairWhite ? matWhiteDiamond : matSapphireDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pSolarFire; mat = isHairWhite ? matInfernoRobe : matMagmaArmor; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matGlacialIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = isHairWhite ? pEmissive : pIridescent;
+                                        mat = isHairWhite ? matCyanRune : matIridescent;
+                                        break;
+                                }
+                            } else {
+                                // Plate Armor, Greaves, Belt & Trim -> Hero Elemental Shader!
+                                switch (theme) {
+                                    case ElementalTheme::BrilliantDiamond:
+                                        sm.pipeline = pDiamond; sm.twoSided = true; mat = matWhiteDiamond; break;
+                                    case ElementalTheme::SolarFire:
+                                        sm.pipeline = pSolarFire; mat = matMagmaArmor; break;
+                                    case ElementalTheme::GlacialIce:
+                                        sm.pipeline = pGlacialIce; sm.twoSided = true; mat = matGlacialIce; break;
+                                    case ElementalTheme::AstralNebula:
+                                        sm.pipeline = pIridescent; mat = matIridescent; break;
+                                }
+                            }
+                        });
+                };
+
+                const flecs::entity wizPrefabs[4] = {
+                    makeWizardVariant("DemoSkel::Wizard_Diamond", ElementalTheme::BrilliantDiamond),
+                    makeWizardVariant("DemoSkel::Wizard_Fire",    ElementalTheme::SolarFire),
+                    makeWizardVariant("DemoSkel::Wizard_Ice",     ElementalTheme::GlacialIce),
+                    makeWizardVariant("DemoSkel::Wizard_Nebula",  ElementalTheme::AstralNebula)
+                };
+                const flecs::entity kingPrefabs[4] = {
+                    makeKingVariant("DemoSkel::King_Diamond", ElementalTheme::BrilliantDiamond),
+                    makeKingVariant("DemoSkel::King_Fire",    ElementalTheme::SolarFire),
+                    makeKingVariant("DemoSkel::King_Ice",     ElementalTheme::GlacialIce),
+                    makeKingVariant("DemoSkel::King_Nebula",  ElementalTheme::AstralNebula)
+                };
+
+                // Pre-resolve AnimationStateMachine param & full multi-layer state palettes (6 unique full actions each!)
+                auto probeKing = Component::AnimationStateMachine::create(world, "DemoKingGraph");
+                auto probeWiz  = Component::AnimationStateMachine::create(world, "DemoWizardGraph");
+                const Core::ParamId kingSpeedParam = probeKing.findParam("speed");
+                const Core::StateId kingLoco       = probeKing.findState("Locomotion");
+                const Core::StateId kingWalkA      = probeKing.findState("WalkSlash");
+                const Core::StateId kingWalkB      = probeKing.findState("WalkWave");
+                const std::array<Core::StateId, 6> kingFullActions = {
+                    probeKing.findState("HeroSalute"),
+                    probeKing.findState("HeroSlash"),
+                    probeKing.findState("HeroInteract"),
+                    probeKing.findState("HeroKick"),
+                    probeKing.findState("HeroPunch"),
+                    probeKing.findState("HeroRoll")
+                };
+
+                const Core::ParamId wizSpeedParam  = probeWiz.findParam("speed");
+                const Core::StateId wizLoco        = probeWiz.findState("Locomotion");
+                const Core::StateId wizWalkA       = probeWiz.findState("WalkSpell1");
+                const Core::StateId wizWalkB       = probeWiz.findState("WalkStaff");
+                const std::array<Core::StateId, 6> wizFullActions = {
+                    probeWiz.findState("HeroSpell2"),
+                    probeWiz.findState("HeroSpell1"),
+                    probeWiz.findState("HeroStaff"),
+                    probeWiz.findState("HeroPickUp"),
+                    probeWiz.findState("HeroPunch"),
+                    probeWiz.findState("HeroRoll")
+                };
+
+                std::mt19937 rng(20270455u);
+                std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+
+                // Helper: spawns a rich multi-layered pure-ECS particle aura around a walking character!
+                uint32_t totalParticlesSpawned = 0u;
+                auto spawnParticleAura = [&](flecs::entity anchor, ElementalTheme theme, bool isWizard, uint32_t charId) {
+                    const uint32_t count = isWizard ? 16u : 10u;
+                    for (uint32_t p = 0u; p < count; ++p) {
+                        const float frac = static_cast<float>(p) / static_cast<float>(count);
+                        const float ph   = frac * 2.0f * PI + u01(rng) * 0.45f;
+
+                        flecs::entity pMesh = mSparkOcta;
+                        flecs::entity pPipe = pParticleEmber;
+                        Component::Material pMat = matEmberFire;
+                        bool twoSided = false;
+
+                        ElementalParticle ep{};
+                        ep.anchor       = anchor;
+                        ep.theme        = theme;
+                        ep.phase        = ph;
+                        ep.orbitAngle   = ph;
+                        ep.riseProgress = frac;
+                        ep.spinAxis = glm::normalize(glm::vec3(u01(rng) - 0.5f, 1.0f, u01(rng) - 0.5f));
+                        ep.spinSpeed = 1.8f + 2.6f * u01(rng);
+
+                        if (theme == ElementalTheme::SolarFire) {
+                            // GPU-deformed undulating Flame Wisps + rising incandescent HDR Embers!
+                            const uint32_t wispCount = isWizard ? 4u : 2u;
+                            if (p < wispCount) {
+                                pMesh = mFlameWisp;
+                                pPipe = pSolarFire;
+                                pMat  = matInfernoRobe;
+                                ep.orbitRadius  = 0.72f + 0.22f * u01(rng);
+                                ep.orbitSpeed   = (p & 1u) ? 2.15f : -1.85f;
+                                ep.baseHeight   = 0.25f;
+                                ep.heightSpan   = 2.15f;
+                                ep.riseSpeed    = 0.42f + 0.14f * u01(rng);
+                                ep.radialExpand = 0.28f;
+                                ep.baseScale    = glm::vec3(0.75f + 0.28f * u01(rng));
+                                ep.alignUpright = true;
+                            } else {
+                                pMesh = mSparkOcta;
+                                pPipe = pParticleEmber;
+                                pMat  = (p % 3u == 0u) ? matEmberGold : matEmberFire;
+                                ep.orbitRadius  = 0.58f + 0.55f * u01(rng);
+                                ep.orbitSpeed   = 1.6f + 1.4f * u01(rng);
+                                ep.baseHeight   = 0.15f;
+                                ep.heightSpan   = 2.65f;
+                                ep.riseSpeed    = 0.48f + 0.35f * u01(rng);
+                                ep.radialExpand = 0.36f;
+                                ep.baseScale    = glm::vec3(0.042f + 0.036f * u01(rng));
+                            }
+                        } else if (theme == ElementalTheme::GlacialIce) {
+                            // Twin tilted rings of sparkling faceted Ice Shards + drifting glacier frost motes!
+                            if (p < count / 2u) {
+                                pMesh = mIceShard;
+                                pPipe = pParticleCrystal;
+                                pMat  = matShardIce;
+                                twoSided = true;
+                                ep.orbitRadius  = 0.92f + 0.26f * u01(rng);
+                                ep.orbitSpeed   = (p & 1u) ? 1.45f : -1.20f;
+                                ep.baseHeight   = 1.15f + (u01(rng) - 0.5f) * 0.55f;
+                                ep.heightSpan   = 0.0f; // crisp tilted cryo halo ring!
+                                ep.riseSpeed    = 0.0f;
+                                ep.tiltAngle    = (p & 1u) ? 0.38f : -0.34f;
+                                ep.baseScale    = glm::vec3(0.14f + 0.08f * u01(rng));
+                            } else {
+                                pMesh = mSparkOcta;
+                                pPipe = pParticleEmber;
+                                pMat  = matEmberFrost;
+                                ep.orbitRadius  = 0.65f + 0.55f * u01(rng);
+                                ep.orbitSpeed   = -1.10f - 0.85f * u01(rng);
+                                ep.baseHeight   = 0.20f;
+                                ep.heightSpan   = 2.30f;
+                                ep.riseSpeed    = 0.32f + 0.22f * u01(rng);
+                                ep.radialExpand = 0.25f;
+                                ep.baseScale    = glm::vec3(0.038f + 0.028f * u01(rng));
+                            }
+                        } else if (theme == ElementalTheme::BrilliantDiamond) {
+                            // Counter-rotating constellation of sparkling faceted Merkaba Diamonds + golden stardust!
+                            if (p < count / 2u) {
+                                pMesh = mDiamondMote;
+                                pPipe = pParticleCrystal;
+                                pMat  = matShardDiamond;
+                                twoSided = true;
+                                ep.orbitRadius  = 0.96f + 0.28f * u01(rng);
+                                ep.orbitSpeed   = (p & 1u) ? 1.35f : -1.55f;
+                                ep.baseHeight   = 1.25f + (u01(rng) - 0.5f) * 0.65f;
+                                ep.heightSpan   = 0.0f;
+                                ep.riseSpeed    = 0.0f;
+                                ep.tiltAngle    = (p & 1u) ? 0.44f : -0.44f;
+                                ep.baseScale    = glm::vec3(0.11f + 0.06f * u01(rng));
+                            } else {
+                                pMesh = mSparkOcta;
+                                pPipe = pParticleEmber;
+                                pMat  = (p % 2u == 0u) ? matDiamondRune : matEmberGold;
+                                ep.orbitRadius  = 0.62f + 0.52f * u01(rng);
+                                ep.orbitSpeed   = 1.8f + 1.1f * u01(rng);
+                                ep.baseHeight   = 0.25f;
+                                ep.heightSpan   = 2.40f;
+                                ep.riseSpeed    = 0.36f + 0.24f * u01(rng);
+                                ep.radialExpand = 0.24f;
+                                ep.baseScale    = glm::vec3(0.036f + 0.026f * u01(rng));
+                            }
+                        } else {
+                            // Astral Nebula: GPU-deformed cosmic plasma wisps + orbiting star-shards + cyan/magenta stardust!
+                            const uint32_t wispCount = isWizard ? 4u : 2u;
+                            if (p < wispCount) {
+                                pMesh = mFlameWisp;
+                                pPipe = pParticleEmber;
+                                pMat  = (p & 1u) ? matEmberAstralCyan : matEmberAstralMag;
+                                ep.orbitRadius  = 0.80f + 0.22f * u01(rng);
+                                ep.orbitSpeed   = (p & 1u) ? 1.95f : -1.75f;
+                                ep.baseHeight   = 0.30f;
+                                ep.heightSpan   = 2.25f;
+                                ep.riseSpeed    = 0.38f + 0.14f * u01(rng);
+                                ep.radialExpand = 0.30f;
+                                ep.baseScale    = glm::vec3(0.68f + 0.24f * u01(rng));
+                                ep.alignUpright = true;
+                            } else if (p < wispCount + 4u) {
+                                pMesh = mDiamondMote;
+                                pPipe = pParticleCrystal;
+                                pMat  = matShardDiamond;
+                                twoSided = true;
+                                ep.orbitRadius  = 1.05f + 0.20f * u01(rng);
+                                ep.orbitSpeed   = -1.45f;
+                                ep.baseHeight   = 1.35f + (u01(rng) - 0.5f) * 0.45f;
+                                ep.tiltAngle    = 0.48f;
+                                ep.baseScale    = glm::vec3(0.095f + 0.045f * u01(rng));
+                            } else {
+                                pMesh = mSparkOcta;
+                                pPipe = pParticleEmber;
+                                pMat  = (p % 2u == 0u) ? matEmberAstralCyan : matEmberAstralMag;
+                                ep.orbitRadius  = 0.60f + 0.58f * u01(rng);
+                                ep.orbitSpeed   = 2.0f + 1.2f * u01(rng);
+                                ep.baseHeight   = 0.20f;
+                                ep.heightSpan   = 2.55f;
+                                ep.riseSpeed    = 0.40f + 0.28f * u01(rng);
+                                ep.radialExpand = 0.32f;
+                                ep.baseScale    = glm::vec3(0.036f + 0.028f * u01(rng));
+                            }
+                        }
+
+                        const std::string pName = "ElemParticle_" + std::to_string(charId) + "_" + std::to_string(p);
+                        auto pe = world.entity(pName.c_str())
+                            .add<Component::TransformGpu>()
+                            .set<Component::Transform>({.position = {0.0f, -20.0f, 0.0f}, .scale = ep.baseScale})
+                            .set<ElementalParticle>(ep);
+                        pe.child()
+                            .set<Component::Mesh>({
+                                .mesh        = pMesh,
+                                .pipeline    = pPipe,
+                                .castShadows = false,
+                                .twoSided    = twoSided
+                            })
+                            .set<Component::Material>(pMat);
+                        ++totalParticlesSpawned;
+                    }
+                };
+
+                // 8.6 Curated Living Cast (5 distinct ActorRoles — zero robotic clone circles!)
+                struct ActorBlueprint {
+                    bool           isWizard;
+                    ElementalTheme theme;
+                    ActorRole      role;
+                    glm::vec3      startPos;
+                    glm::vec3      homePos;
+                    glm::vec3      lookTarget;
+                    float          orbitRadius{2.3f};
+                    float          orbitAngle{0.0f};
+                    float          orbitDir{1.0f};
+                    float          baseWalkSpeed{1.45f};
+                    float          noticeRadius{9.5f};
+                    int            partnerSlot{-1};
+                    std::array<glm::vec3, 6> waypoints{};
+                    uint32_t       waypointCount{0u};
+                };
+
+                std::vector<ActorBlueprint> cast;
+                cast.reserve(std::max<uint32_t>(opts.characterCount, 22u));
+
+                // --- Zone A (Act 1-2): 4 Causeway Hosts (natural strolling / rune-inspecting / camera-greeting!) ---
+                {
+                    ActorBlueprint a{true, ElementalTheme::AstralNebula, ActorRole::CausewayHost,
+                        {-2.65f, 0.0f, 47.4f}, {-2.65f, 0.0f, 47.4f}, {0.0f, 0.0f, 49.0f}, 0.0f, 0.0f, 1.0f, 1.25f, 8.8f};
+                    a.waypoints = {glm::vec3(-2.75f,0,48.5f), glm::vec3(-2.35f,0,45.6f), glm::vec3(-3.05f,0,46.8f)};
+                    a.waypointCount = 3u;
+                    cast.push_back(a);
+                }
+                {
+                    ActorBlueprint a{true, ElementalTheme::SolarFire, ActorRole::CausewayHost,
+                        {2.65f, 0.0f, 41.8f}, {2.65f, 0.0f, 41.8f}, {0.0f, 0.0f, 43.0f}, 0.0f, 0.0f, 1.0f, 1.55f, 8.8f};
+                    a.waypoints = {glm::vec3(2.85f,0,43.5f), glm::vec3(2.40f,0,39.8f), glm::vec3(3.10f,0,41.6f)};
+                    a.waypointCount = 3u;
+                    cast.push_back(a);
+                }
+                {
+                    ActorBlueprint a{false, ElementalTheme::BrilliantDiamond, ActorRole::CausewayHost,
+                        {-2.65f, 0.0f, 35.6f}, {-2.65f, 0.0f, 35.6f}, {2.5f, 0.0f, 34.8f}, 0.0f, 0.0f, 1.0f, 1.40f, 9.0f};
+                    a.waypoints = {glm::vec3(-2.85f,0,36.8f), glm::vec3(-2.25f,0,33.8f), glm::vec3(-3.00f,0,35.2f)};
+                    a.waypointCount = 3u;
+                    cast.push_back(a);
+                }
+                {
+                    ActorBlueprint a{true, ElementalTheme::GlacialIce, ActorRole::CausewayHost,
+                        {2.65f, 0.0f, 34.6f}, {2.65f, 0.0f, 34.6f}, {-2.5f, 0.0f, 35.4f}, 0.0f, 0.0f, 1.0f, 1.35f, 9.0f};
+                    a.waypoints = {glm::vec3(2.85f,0,36.0f), glm::vec3(2.30f,0,33.0f), glm::vec3(3.05f,0,34.4f)};
+                    a.waypointCount = 3u;
+                    cast.push_back(a);
+                }
+
+                // --- Zone B (Act 2): 2 Iris Portal Gatekeepers (regal vigil -> synchronized blade salute!) ---
+                cast.push_back({false, ElementalTheme::SolarFire, ActorRole::PortalGatekeeper,
+                    {-3.05f, 0.0f, 28.4f}, {-3.05f, 0.0f, 28.4f}, {0.0f, 0.0f, 34.0f}, 0.0f, 0.0f, 1.0f, 1.1f, 9.6f});
+                cast.push_back({false, ElementalTheme::GlacialIce, ActorRole::PortalGatekeeper,
+                    { 3.05f, 0.0f, 28.4f}, { 3.05f, 0.0f, 28.4f}, {0.0f, 0.0f, 34.0f}, 0.0f, 0.0f, 1.0f, 1.1f, 9.6f});
+
+                // --- Zone C (Act 3): 2 Live Elemental Exhibition Sparring Pairs (4 SanctuaryDuelists!) ---
+                // West Plaza Duel: Brilliant Diamond King vs Solar Fire Archmage around (-10.8, 0, -0.5)
+                const int westDuelA = static_cast<int>(cast.size());
+                cast.push_back({false, ElementalTheme::BrilliantDiamond, ActorRole::SanctuaryDuelist,
+                    {-10.8f - 2.3f, 0.0f, -0.5f}, {-10.8f, 0.0f, -0.5f}, {-10.8f, 0.0f, -0.5f}, 2.3f, PI, 1.0f, 1.45f, 9.8f, westDuelA + 1});
+                cast.push_back({true,  ElementalTheme::SolarFire,        ActorRole::SanctuaryDuelist,
+                    {-10.8f + 2.3f, 0.0f, -0.5f}, {-10.8f, 0.0f, -0.5f}, {-10.8f, 0.0f, -0.5f}, 2.3f, 0.0f, 1.0f, 1.45f, 9.8f, westDuelA});
+
+                // East Plaza Duel: Glacial Ice King vs Astral Nebula Archmage around (+10.8, 0, +0.5)
+                const int eastDuelA = static_cast<int>(cast.size());
+                cast.push_back({false, ElementalTheme::GlacialIce,       ActorRole::SanctuaryDuelist,
+                    { 10.8f - 2.3f, 0.0f,  0.5f}, { 10.8f, 0.0f,  0.5f}, { 10.8f, 0.0f,  0.5f}, 2.3f, PI, -1.0f, 1.45f, 9.8f, eastDuelA + 1});
+                cast.push_back({true,  ElementalTheme::AstralNebula,     ActorRole::SanctuaryDuelist,
+                    { 10.8f + 2.3f, 0.0f,  0.5f}, { 10.8f, 0.0f,  0.5f}, { 10.8f, 0.0f,  0.5f}, 2.3f, 0.0f, -1.0f, 1.45f, 9.8f, eastDuelA});
+
+                // --- Zone C (Act 3-4): 8 Free-Wandering Sanctuary Pilgrims (organic multi-waypoint tours!) ---
+                for (int k = 0; k < 8; ++k) {
+                    const bool isWiz = (k % 3 != 0);
+                    const auto th = static_cast<ElementalTheme>((k + 2) % 4);
+                    ActorBlueprint p{isWiz, th, ActorRole::FreePilgrim,
+                        {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                        0.0f, 0.0f, (k & 1) ? 1.0f : -1.0f, 1.35f + 0.35f * (k % 3), 10.2f};
+                    // 6 distinct curved Sanctuary landmarks clearing Ziggurat (r>8.4) & Filigree (r<16.2)
+                    const float baseAng = (2.0f * PI * static_cast<float>(k)) / 8.0f + 0.25f;
+                    const float dir     = (k & 1) ? 1.0f : -1.0f;
+                    for (uint32_t w = 0u; w < 6u; ++w) {
+                        const float a = baseAng + dir * (static_cast<float>(w) * 1.0471975f + 0.18f * std::sin(static_cast<float>(k + w)));
+                        const float r = ((w + k) % 2 == 0) ? 9.2f : 14.6f;
+                        p.waypoints[w] = {std::cos(a) * r, 0.0f, std::sin(a) * r};
+                    }
+                    p.waypointCount = 6u;
+                    p.startPos = p.waypoints[0];
+                    cast.push_back(p);
+                }
+
+                // --- Zone D (Act 5): 4 Double-Helix Spire Ritualists around (0, 0, -26) ---
+                for (int k = 0; k < 4; ++k) {
+                    const float ang = (2.0f * PI * static_cast<float>(k)) / 4.0f + 0.45f;
+                    const glm::vec3 sp(std::cos(ang) * 5.8f, 0.0f, -26.0f + std::sin(ang) * 5.8f);
+                    cast.push_back({(k % 2 == 0), static_cast<ElementalTheme>(k), ActorRole::SpireRitualist,
+                        sp, {0.0f, 0.0f, -26.0f}, {0.0f, 0.0f, -26.0f}, 5.8f, ang, (k & 1) ? 1.0f : -1.0f, 1.30f, 10.5f});
+                }
+
+                // Extra characters if user passes --characters > 22
+                for (uint32_t extra = 22u; extra < opts.characterCount; ++extra) {
+                    const uint32_t idx = extra - 22u;
+                    const uint32_t rem = opts.characterCount - 22u;
+                    const float baseAng = (2.0f * PI * static_cast<float>(idx)) / static_cast<float>(std::max(rem, 1u));
+                    ActorBlueprint p{(extra % 2u == 0u), static_cast<ElementalTheme>(extra % 4u), ActorRole::FreePilgrim,
+                        {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 0.0f, 0.0f, 1.0f, 1.50f, 9.5f};
+                    for (uint32_t w = 0u; w < 6u; ++w) {
+                        const float a = baseAng + static_cast<float>(w) * 1.0471975f;
+                        const float r = (w % 2u == 0u) ? 15.8f : 11.2f;
+                        p.waypoints[w] = {std::cos(a) * r, 0.0f, std::sin(a) * r};
+                    }
+                    p.waypointCount = 6u;
+                    p.startPos = p.waypoints[0];
+                    cast.push_back(p);
+                }
+
+                const uint32_t spawnN = std::min<uint32_t>(opts.characterCount, static_cast<uint32_t>(cast.size()));
+                std::vector<flecs::entity> spawnedHeroes(spawnN);
+
+                for (uint32_t i = 0u; i < spawnN; ++i) {
+                    const auto& bp = cast[i];
+                    const uint32_t thIdx = static_cast<uint32_t>(bp.theme);
+                    const flecs::entity prefab = bp.isWizard ? wizPrefabs[thIdx] : kingPrefabs[thIdx];
+                    const float charScale = bp.isWizard ? 0.58f : 0.98f;
+
+                    auto anim = Component::AnimationStateMachine::create(
+                        world, bp.isWizard ? "DemoWizardGraph" : "DemoKingGraph");
+                    const float initBlendSpd = (bp.role == ActorRole::PortalGatekeeper) ? 0.0f : 0.45f;
+                    anim.setParam(bp.isWizard ? wizSpeedParam : kingSpeedParam, initBlendSpd);
+                    anim.speed = 0.90f + 0.20f * u01(rng);
+                    anim.runtime[anim.current].time = u01(rng); // 100% unique stride phase on frame 0!
+
+                    const glm::vec3 toLook = bp.lookTarget - bp.startPos;
+                    const float initYaw = (glm::dot(toLook, toLook) > 1e-4f)
+                        ? std::atan2(toLook.x, toLook.z)
+                        : 0.0f;
+
+                    WalkPatrol wp{};
+                    wp.role                = bp.role;
+                    wp.theme               = bp.theme;
+                    wp.isWizard            = bp.isWizard;
+                    wp.homePos             = bp.homePos;
+                    wp.lookTarget          = bp.lookTarget;
+                    wp.waypoints           = bp.waypoints;
+                    wp.waypointCount       = bp.waypointCount;
+                    wp.waypointIdx         = (bp.waypointCount > 1u) ? 1u : 0u;
+                    wp.orbitRadius         = bp.orbitRadius;
+                    wp.orbitAngle          = bp.orbitAngle;
+                    wp.orbitDir            = bp.orbitDir;
+                    wp.moveSpeed           = bp.baseWalkSpeed;
+                    wp.smoothSpeed         = initBlendSpd;
+                    wp.currentYaw          = initYaw;
+                    wp.baseWalkSpeed       = bp.baseWalkSpeed;
+                    wp.stateTimer          = 1.4f + 3.2f * u01(rng);
+                    wp.isPausedObserving   = (bp.role == ActorRole::PortalGatekeeper) || (bp.role == ActorRole::CausewayHost && i == 0u);
+                    wp.ambientGestureTimer = 1.6f + 3.8f * u01(rng);
+                    wp.rngState            = 918273u + i * 7919u;
+                    wp.noticeRadius        = bp.noticeRadius;
+                    wp.speedParam          = bp.isWizard ? wizSpeedParam : kingSpeedParam;
+                    wp.locomotionState     = bp.isWizard ? wizLoco       : kingLoco;
+                    wp.walkMaskA           = bp.isWizard ? wizWalkA      : kingWalkA;
+                    wp.walkMaskB           = bp.isWizard ? wizWalkB      : kingWalkB;
+                    wp.fullActions         = bp.isWizard ? wizFullActions : kingFullActions;
+                    wp.fullActionCount     = 6u;
+
+                    const std::string eName = (bp.isWizard ? "Archmage_" : "Sovereign_") + std::to_string(i);
+                    auto hero = world.entity(eName.c_str())
+                        .is_a(prefab)
+                        .set<Component::Transform>({
+                            .position = bp.startPos,
+                            .rotation = glm::angleAxis(initYaw, glm::vec3(0.0f, 1.0f, 0.0f)),
+                            .scale    = glm::vec3(charScale)
+                        })
+                        .set<Component::AnimationStateMachine>(anim)
+                        .set<WalkPatrol>(wp);
+
+                    spawnedHeroes[i] = hero;
+
+                    // Equip every King with a bespoke sculpted Royal Weapon (Wrist.R) + matching Off-Hand Regalia (Wrist.L)!
+                    if (!bp.isWizard) {
+                        flecs::entity mainMesh = mKingGreatsword;
+                        flecs::entity mainPipe = pDiamond;
+                        Component::Material mainMat = matWhiteDiamond;
+                        bool mainTwoSided = true;
+
+                        flecs::entity offMesh = mKingKiteShield;
+                        flecs::entity offPipe = pDiamond;
+                        Component::Material offMat = matSapphireDiamond;
+                        bool offTwoSided = true;
+
+                        switch (bp.theme) {
+                            case ElementalTheme::BrilliantDiamond:
+                                // Winged Royal Greatsword (Diamond) + Faceted Heraldic Kite Shield (Sapphire Diamond)
+                                mainMesh = mKingGreatsword; mainPipe = pDiamond;    mainMat = matWhiteDiamond;    mainTwoSided = true;
+                                offMesh  = mKingKiteShield; offPipe  = pDiamond;    offMat  = matSapphireDiamond; offTwoSided  = true;
+                                break;
+                            case ElementalTheme::SolarFire:
+                                // Fluted Twin-Faced Solar Warhammer (Molten Magma) + Blazing Royal Globus Orb
+                                mainMesh = mKingWarhammer;  mainPipe = pSolarFire;  mainMat = matMagmaArmor;      mainTwoSided = false;
+                                offMesh  = mKingRoyalOrb;   offPipe  = pSolarFire;  offMat  = matInfernoRobe;     offTwoSided  = false;
+                                break;
+                            case ElementalTheme::GlacialIce:
+                                // Swept Double-Crescent Frost Battle-Axe (Glacial Ice) + Frosted Kite Shield
+                                mainMesh = mKingBattleAxe;  mainPipe = pGlacialIce; mainMat = matGlacialIce;      mainTwoSided = true;
+                                offMesh  = mKingKiteShield; offPipe  = pGlacialIce; offMat  = matDeepIce;         offTwoSided  = true;
+                                break;
+                            case ElementalTheme::AstralNebula:
+                                // Crowned Astral Scepter-Halberd (Iridescent) + Brilliant Armillary Orb
+                                mainMesh = mKingScepter;    mainPipe = pIridescent; mainMat = matIridescent;      mainTwoSided = false;
+                                offMesh  = mKingRoyalOrb;   offPipe  = pDiamond;    offMat  = matWhiteDiamond;    offTwoSided  = true;
+                                break;
+                        }
+                        hero.child()
+                            .set<Component::SkeletonMesh>({
+                                .mesh      = mainMesh,
+                                .pipeline  = mainPipe,
+                                .nodeIndex = kingWristR,
+                                .twoSided  = mainTwoSided
+                            })
+                            .set<Component::Material>(mainMat);
+
+                        hero.child()
+                            .set<Component::SkeletonMesh>({
+                                .mesh      = offMesh,
+                                .pipeline  = offPipe,
+                                .nodeIndex = kingWristL,
+                                .twoSided  = offTwoSided
+                            })
+                            .set<Component::Material>(offMat);
+                    }
+
+                    // Wreath every Wizard & King in a live pure-ECS Elemental Particle Aura!
+                    spawnParticleAura(hero, bp.theme, bp.isWizard, i);
+                }
+
+                // Wire up SanctuaryDuelist sparring partner entity handles!
+                for (uint32_t i = 0u; i < spawnN; ++i) {
+                    if (cast[i].partnerSlot >= 0 && static_cast<uint32_t>(cast[i].partnerSlot) < spawnN) {
+                        spawnedHeroes[i].get_mut<WalkPatrol>().partner = spawnedHeroes[static_cast<uint32_t>(cast[i].partnerSlot)];
+                    }
+                }
+
+                std::cout << "[DemoWorld] Spawned " << spawnN
+                          << " living Elemental Sovereigns & Archmages (Hosts, Gatekeepers, Duelists, Pilgrims, Ritualists)"
+                          << " + " << totalParticlesSpawned << " pure-ECS Mesh/Deformer elemental particles.\n";
+            }
         }
     };
 
