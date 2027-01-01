@@ -409,7 +409,7 @@ namespace Lynn {
                             if (!cell) continue;
 
                             if (cell->renderState == Component::CellStreamState::Active &&
-                                itRev->dist > cfg.renderUnloadRadius &&
+                                itRev->predDist > cfg.renderUnloadRadius &&
                                 renderUnloads < cfg.maxRenderCellUnloadsPerTick) {
                                 if (cfg.useWarmHideForStaticCells &&
                                     cell->contentRoot.is_valid() && cell->contentRoot.is_alive()) {
@@ -436,7 +436,7 @@ namespace Lynn {
                                 ++stats.totalRenderUnloads;
                             } else if ((cell->renderState == Component::CellStreamState::HlodOnly ||
                                         cell->renderState == Component::CellStreamState::Prefetching) &&
-                                       itRev->dist > cfg.hlodUnloadRadius) {
+                                       itRev->predDist > cfg.hlodUnloadRadius) {
                                 if (cell->hlodEntity.is_valid() && cell->hlodEntity.is_alive()) {
                                     Streaming::setEntityHierarchyHidden(cell->hlodEntity, true);
                                 }
@@ -444,7 +444,7 @@ namespace Lynn {
                             }
 
                             if (cell->physicsState != Component::PhysicsCellState::Unloaded &&
-                                itRev->dist > cfg.physicsUnloadRadius &&
+                                itRev->predDist > cfg.physicsUnloadRadius &&
                                 physUnloads < cfg.maxPhysicsCellUnloadsPerTick) {
                                 const auto prevPhys = cell->physicsState;
                                 cell->physicsState = Component::PhysicsCellState::Unloaded;
